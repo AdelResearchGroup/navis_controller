@@ -1,0 +1,11 @@
+# Low limits for the interactive motion check (tools/motion_check.py), loaded after navis.yaml.
+# To use them with the launch file instead:
+#   ros2 launch navis_controller navis.launch.py params_file:=<path>/config/motion_test.yaml
+# (that file then replaces navis.yaml, so unset parameters fall back to the node defaults).
+
+/**/navis_websocket:
+  ros__parameters:
+    cmd_vel_enabled: false
+    max_linear_speed: 0.2   # m/s
+    max_angular_speed: 0.3  # rad/s
+    cmd_vel_timeout: 0.5    # s

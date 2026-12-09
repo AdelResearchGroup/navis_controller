@@ -208,9 +208,10 @@ are always streamed. There is a delay of up to 1 s before the first message afte
 | `service_timeout` | `30.0` | max wait for a Navis service response (s) |
 | `reconnect_delay` | `2.0` | delay between reconnect attempts (s) |
 | `heartbeat_period` | `1.0` | ping period (s) |
-| `cmd_vel_topic` | `/cmd_vel` | Navis topic that velocity commands are published to |
+| `cmd_vel_topic` | `/cmd_vel` (`config/navis.yaml`: `/run_management/virtual_joy`) | Navis topic that velocity commands are published to. On the robot a velocity mux (`/mux_vel`) forwards either `/cmd_vel` (Navis's navigation output) or `/run_management/virtual_joy` (manual input) to the base; use `virtual_joy` |
 | `cmd_vel_enabled` | `false` | start with `navis/cmd_vel` forwarding enabled |
 | `max_linear_speed`, `max_angular_speed` | `1.5`, `1.5` | clamp for forwarded velocities (m/s, rad/s) |
+| `cmd_vel_timeout` | `0.5` | send a stop if `navis/cmd_vel` goes quiet this long after a non-zero command (s, 0 = off) |
 
 Timestamps are replaced with local time by default because the robot clock is not guaranteed to be
 in sync with the ROS machine.
@@ -285,3 +286,33 @@ slash, valid quaternions, consistent LaserScan/PointCloud2 sizes, battery percen
 when unused, and the charge point. Topics that depend on hardware or the current mode (camera, GNSS,
 point cloud, localization) are skipped when nothing arrives within 5 s. It cannot tell whether task
 headings are in degrees or radians; compare a task's heading with the Navis web UI for that.
+
+### Motion check (moves the robot)
+
+`tools/motion_check.py` is an interactive script for the first motion tests. It is not part of the test
+suite; run it yourself, standing next to the robot, with the e-stop and RC transmitter in reach and
+several metres of free space:
+
+```bash
+pixi run motion-check --robot-ip 192.168.6.102
+```
+
+It starts its own `navis_websocket` bridge with the low limits from
+[`config/motion_test.yaml`](config/motion_test.yaml) (0.2 m/s, 0.3 rad/s), checks the robot state
+(faults, RC control, navigation running), and then asks before each step:
+
+1. turn left in place (default 0.2 rad/s for 1 s, about 11°). This also finds the topic Navis moves the
+   base on: `/cmd_vel`, or `/run_management/virtual_joy` if `/cmd_vel` does nothing.
+2. turn back right
+3. bridge timeout: the command stream stops without a stop command; the bridge must stop the robot
+   after `cmd_vel_timeout`
+4. drive forward and backward (default 0.15 m/s for 1 s, about 15 cm)
+5. optional: what Navis does by itself when commands stop arriving (bridge timeout switched off;
+   the script sends a stop after at most 3 s)
+
+Every step reports the commanded and measured motion from `/odom_raw` (distance, angle, peak speed,
+time to standstill, wrong direction). On any error, Ctrl-C or `q` it disables velocity forwarding,
+which sends a stop. `--linear`, `--angular` and `--duration` change the pulses (at most 0.2 m/s,
+0.3 rad/s, 2 s). The fake server simulates a base for trying the script without the robot:
+`pixi run fake-navis` (add `--motion-topic /run_management/virtual_joy` to test the fallback), then
+`pixi run motion-check --robot-ip 127.0.0.1`.

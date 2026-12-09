@@ -26,6 +26,11 @@ Services:
     navis/set_charging            std_srvs/srv/SetBool           -> call /find_charger/set_charge
     navis/set_charge_level        navis_msgs/srv/SetChargeLevel  -> call /find_charger/set_charge_level
     navis/enable_cmd_vel          std_srvs/srv/SetBool           enable/disable forwarding of navis/cmd_vel
+
+Velocity safety: navis/cmd_vel is only forwarded after navis/enable_cmd_vel, speeds are clamped to
+max_linear_speed / max_angular_speed, and a zero twist is sent when forwarding is disabled, when
+navis/cmd_vel goes quiet for cmd_vel_timeout after a non-zero command, and when the node shuts down.
+These parameters and cmd_vel_topic can be changed at runtime (cmd_vel_topic only while disabled).
 """
 
 import array
@@ -57,7 +62,7 @@ from navis_msgs.msg import (
     TaskStatus,
 )
 from navis_msgs.srv import GetChargePoint, NavInput, SetChargeLevel
-from rcl_interfaces.msg import Log
+from rcl_interfaces.msg import Log, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -418,6 +423,8 @@ class NavisWebsocketClient(Node):
         self.declare_parameter("cmd_vel_enabled", False)
         self.declare_parameter("max_linear_speed", 1.5)  # m/s, Navis limit
         self.declare_parameter("max_angular_speed", 1.5)  # rad/s, Navis limit
+        # Send a stop if navis/cmd_vel goes quiet for this long after a non-zero command (0 = off).
+        self.declare_parameter("cmd_vel_timeout", 0.5)
 
         self._url = self.get_parameter("ws_url").value
         self._always = {t if t.startswith("/") else "/" + t for t in self.get_parameter("always_subscribe").value if t}
@@ -435,6 +442,11 @@ class NavisWebsocketClient(Node):
         self._cmd_vel_enabled = bool(self.get_parameter("cmd_vel_enabled").value)
         self._max_lin = float(self.get_parameter("max_linear_speed").value)
         self._max_ang = float(self.get_parameter("max_angular_speed").value)
+        self._cmd_vel_timeout = float(self.get_parameter("cmd_vel_timeout").value)
+        self._cmd_lock = threading.Lock()
+        self._last_cmd_time = 0.0  # time.monotonic() of the last forwarded command
+        self._moving = False  # the last forwarded command was non-zero
+        self.add_on_set_parameters_callback(self._on_set_parameters)
 
         self._cb_group = ReentrantCallbackGroup()
 
@@ -494,6 +506,7 @@ class NavisWebsocketClient(Node):
 
         # --- Commands from ROS -----------------------------------------------------------------
         self.create_subscription(Twist, "navis/cmd_vel", self._cmd_vel_cb, 10, callback_group=self._cb_group)
+        self.create_timer(0.05, self._cmd_vel_watchdog, callback_group=self._cb_group)
         self.create_subscription(LightCommand, "navis/light_command", self._light_cb, 10, callback_group=self._cb_group)
         self.create_subscription(
             PoseWithCovarianceStamped, "navis/initialpose", self._initialpose_cb, 10, callback_group=self._cb_group
@@ -859,10 +872,7 @@ class NavisWebsocketClient(Node):
     def _enable_cmd_vel_cb(self, request: SetBool.Request, response: SetBool.Response):
         self._cmd_vel_enabled = request.data
         if not request.data:
-            try:
-                self._send_twist(0.0, 0.0)  # stop the robot when manual control is released
-            except NavisError as e:
-                self.get_logger().warning(f"Could not send stop command: {e}")
+            self._stop("cmd_vel forwarding disabled")  # stop the robot when manual control is released
         response.success = True
         response.message = f"cmd_vel forwarding {'enabled' if request.data else 'disabled'}"
 
@@ -891,10 +901,60 @@ class NavisWebsocketClient(Node):
             return
         lin = max(-self._max_lin, min(self._max_lin, msg.linear.x))
         ang = max(-self._max_ang, min(self._max_ang, msg.angular.z))
+        with self._cmd_lock:
+            self._last_cmd_time = time.monotonic()
+            self._moving = lin != 0.0 or ang != 0.0
         try:
             self._send_twist(lin, ang)
         except NavisError as e:
             self.get_logger().warning(f"cmd_vel not sent: {e}", throttle_duration_sec=5.0)
+
+    def _stop(self, reason: str) -> bool:
+        """Send a zero twist. Returns False if it could not be sent."""
+        with self._cmd_lock:
+            self._moving = False
+        try:
+            self._send_twist(0.0, 0.0)
+            return True
+        except NavisError as e:
+            self.get_logger().warning(f"Could not send stop command ({reason}): {e}")
+            return False
+
+    def _cmd_vel_watchdog(self) -> None:
+        """Stop the robot if the navis/cmd_vel publisher goes quiet in the middle of a motion."""
+        if self._cmd_vel_timeout <= 0.0:
+            return
+        with self._cmd_lock:
+            stale = self._moving and time.monotonic() - self._last_cmd_time > self._cmd_vel_timeout
+        if stale:
+            self.get_logger().warning(
+                f"No navis/cmd_vel for {self._cmd_vel_timeout:.2f} s, sending stop", throttle_duration_sec=5.0
+            )
+            self._stop("cmd_vel timeout")
+
+    def _on_set_parameters(self, params):
+        """Allow the cmd_vel limits, timeout and topic to be changed at runtime."""
+        result = SetParametersResult(successful=True)
+        for param in params:
+            if param.name == "cmd_vel_topic" and param.value != self._cmd_vel_topic:
+                if self._cmd_vel_enabled:
+                    return SetParametersResult(
+                        successful=False, reason="disable cmd_vel forwarding before changing cmd_vel_topic"
+                    )
+        for param in params:
+            if param.name == "max_linear_speed":
+                self._max_lin = abs(float(param.value))
+            elif param.name == "max_angular_speed":
+                self._max_ang = abs(float(param.value))
+            elif param.name == "cmd_vel_timeout":
+                self._cmd_vel_timeout = float(param.value)
+            elif param.name == "cmd_vel_topic":
+                self._cmd_vel_topic = str(param.value)
+            elif param.name == "cmd_vel_enabled":
+                self._cmd_vel_enabled = bool(param.value)
+                if not self._cmd_vel_enabled:
+                    self._stop("cmd_vel forwarding disabled")
+        return result
 
     def _light_cb(self, msg: LightCommand) -> None:
         try:
@@ -953,6 +1013,8 @@ class NavisWebsocketClient(Node):
     # ------------------------------------------------------------------------------------------
 
     def destroy_node(self):
+        if self._ws is not None and self._loop.is_running():
+            self._stop("node shutting down")  # never leave the base moving
         self._stopping = True
         ws = self._ws
         if ws is not None and self._loop.is_running():

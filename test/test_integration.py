@@ -63,7 +63,9 @@ def h():
 
     assert wait_for(lambda: fake.connections >= 1), "websocket node never connected"
     try:
-        yield Harness(fake, client)
+        harness = Harness(fake, client)
+        harness.ws = ws
+        yield harness
     finally:
         executor.shutdown()
         spin_thread.join(timeout=5.0)
@@ -343,6 +345,100 @@ def test_cmd_vel_gated_and_clamped(h):
         assert stop["linear"]["x"] == 0.0 and stop["angular"]["z"] == 0.0
     finally:
         h.client.destroy_publisher(pub)
+
+
+def is_stop(cmd) -> bool:
+    return cmd["linear"]["x"] == 0.0 and cmd["angular"]["z"] == 0.0
+
+
+def test_cmd_vel_timeout_sends_stop(h):
+    pub = h.client.create_publisher(Twist, "/navis/cmd_vel", 10)
+    try:
+        assert wait_for(lambda: pub.get_subscription_count() > 0)
+        assert h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=True)).success
+        before = len(h.fake.published("/cmd_vel"))
+        slow = Twist()
+        slow.angular.z = 0.1
+
+        def sent():
+            pub.publish(slow)
+            return len(h.fake.published("/cmd_vel")) > before
+
+        assert wait_for(sent)
+        last_publish = time.monotonic()  # the publisher now goes quiet, as if it crashed
+
+        def stopped():
+            cmds = h.fake.published("/cmd_vel")[before:]
+            return cmds and is_stop(cmds[-1])
+
+        assert wait_for(stopped, timeout=2.0), "no stop after navis/cmd_vel went quiet"
+        assert time.monotonic() - last_publish >= 0.4  # cmd_vel_timeout = 0.5 s
+        count = len(h.fake.published("/cmd_vel"))
+        time.sleep(0.8)
+        assert len(h.fake.published("/cmd_vel")) == count, "stop must be sent once, not repeated"
+    finally:
+        h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=False))
+        h.client.destroy_publisher(pub)
+
+
+def test_cmd_vel_runtime_parameters(h):
+    pub = h.client.create_publisher(Twist, "/navis/cmd_vel", 10)
+    joy = "/run_management/virtual_joy"
+    try:
+        assert wait_for(lambda: pub.get_subscription_count() > 0)
+        assert h.ws.set_parameters([Parameter("max_linear_speed", value=0.2)])[0].successful
+        assert h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=True)).success
+
+        # The topic cannot be switched while forwarding is enabled
+        assert not h.ws.set_parameters([Parameter("cmd_vel_topic", value=joy)])[0].successful
+
+        fast = Twist()
+        fast.linear.x = 1.0
+        before = len(h.fake.published("/cmd_vel"))
+
+        def sent():
+            pub.publish(fast)
+            return len(h.fake.published("/cmd_vel")) > before
+
+        assert wait_for(sent)
+        assert h.fake.published("/cmd_vel")[before]["linear"]["x"] == pytest.approx(0.2)
+
+        assert h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=False)).success
+        assert h.ws.set_parameters([Parameter("cmd_vel_topic", value=joy)])[0].successful
+        assert h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=True)).success
+
+        def sent_joy():
+            pub.publish(fast)
+            return h.fake.published(joy)
+
+        assert wait_for(sent_joy)
+        assert h.fake.published(joy)[0]["linear"]["x"] == pytest.approx(0.2)
+    finally:
+        h.call(SetBool, "/navis/enable_cmd_vel", SetBool.Request(data=False))
+        h.ws.set_parameters([Parameter("cmd_vel_topic", value="/cmd_vel"), Parameter("max_linear_speed", value=1.5)])
+        h.client.destroy_publisher(pub)
+
+
+def test_stop_on_shutdown(h):
+    node = NavisWebsocketClient(
+        namespace="shutdown_test",
+        parameter_overrides=[
+            Parameter("ws_url", value=f"ws://127.0.0.1:{h.fake.ws_port}"),
+            Parameter("cmd_vel_enabled", value=True),
+            Parameter("cmd_vel_timeout", value=0.0),  # only the shutdown may stop it
+        ],
+    )
+    try:
+        assert wait_for(lambda: node._ws is not None)
+        before = len(h.fake.published("/cmd_vel"))
+        slow = Twist()
+        slow.angular.z = 0.1
+        node._cmd_vel_cb(slow)
+        assert wait_for(lambda: len(h.fake.published("/cmd_vel")) > before)
+        assert not is_stop(h.fake.published("/cmd_vel")[-1])
+    finally:
+        node.destroy_node()
+    assert is_stop(h.fake.published("/cmd_vel")[-1])
 
 
 def test_initialpose(h):

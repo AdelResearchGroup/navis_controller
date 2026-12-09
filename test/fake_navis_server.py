@@ -20,6 +20,7 @@ Or run standalone and point the launch file at it:
 import argparse
 import asyncio
 import json
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -124,8 +125,9 @@ class FakeNavis:
         self.connections = 0  # total websocket connections accepted so far
 
         # Knobs for tests
-        self.echo_ids = True
-        self.auth_error_as_http_401 = False  # reject bad tokens with HTTP 401 instead of code 1012  # echo the call_service "id" in service_response
+        self.echo_ids = True  # echo the call_service "id" in service_response
+        self.auth_error_as_http_401 = False  # reject bad tokens with HTTP 401 instead of code 1012
+        self.motion_topic = "/cmd_vel"  # velocity commands on this topic move the simulated base
         self.service_delay: Callable[[str, dict], float] = lambda service, args: 0.0
 
         self.valid_tokens: set[str] = set()
@@ -133,6 +135,8 @@ class FakeNavis:
         self.topic_messages = json.loads(json.dumps(TOPIC_MESSAGES))  # deep copy: navigation state changes
 
         self._conns: list[dict] = []
+        self._motion_lock = threading.Lock()
+        self._motion = {"x": 0.0, "y": 0.0, "yaw": 0.0, "v": 0.0, "w": 0.0, "t": time.monotonic()}
         self._http: Optional[ThreadingHTTPServer] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_server = None
@@ -408,6 +412,8 @@ class FakeNavis:
                     conn["subs"].add(msg.get("topic"))
                 elif op == "unsubscribe":
                     conn["subs"].discard(msg.get("topic"))
+                elif op == "publish" and msg.get("topic") == self.motion_topic:
+                    self._command(msg.get("msg") or {})
                 elif op == "call_service":
                     asyncio.ensure_future(self._answer(ws, msg))
         except websockets.ConnectionClosed:
@@ -420,14 +426,78 @@ class FakeNavis:
     async def _publisher(self, conn: dict) -> None:
         while True:
             for topic in list(conn["subs"]):
-                if topic in self.topic_messages:
+                msg = self._dynamic_message(topic) or self.topic_messages.get(topic)
+                if msg is not None:
                     try:
-                        await conn["ws"].send(
-                            json.dumps({"op": "publish", "topic": topic, "msg": self.topic_messages[topic]})
-                        )
+                        await conn["ws"].send(json.dumps({"op": "publish", "topic": topic, "msg": msg}))
                     except Exception:  # noqa: BLE001
                         return
             await asyncio.sleep(self.publish_period)
+
+    # ------------------------------------------------------------------ simulated base
+
+    def _integrate(self) -> dict:
+        """Advance the simulated base to now. It keeps the last velocity until told otherwise
+        (no timeout of its own: the worst case for the bridge)."""
+        with self._motion_lock:
+            m = self._motion
+            now = time.monotonic()
+            dt, m["t"] = now - m["t"], now
+            m["yaw"] += m["w"] * dt
+            m["x"] += m["v"] * math.cos(m["yaw"]) * dt
+            m["y"] += m["v"] * math.sin(m["yaw"]) * dt
+            return dict(m)
+
+    def _command(self, msg: dict) -> None:
+        self._integrate()
+        with self._motion_lock:
+            self._motion["v"] = float((msg.get("linear") or {}).get("x") or 0.0)
+            self._motion["w"] = float((msg.get("angular") or {}).get("z") or 0.0)
+
+    def _dynamic_message(self, topic: str):
+        if topic == "/odom_raw":
+            m = self._integrate()
+            now = time.time()
+            return {
+                "header": {"stamp": {"secs": int(now), "nsecs": int((now % 1) * 1e9)}, "frame_id": "odom", "seq": 0},
+                "child_frame_id": "base_link",
+                "pose": {
+                    "pose": {
+                        "position": {"x": m["x"], "y": m["y"], "z": 0.0},
+                        "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(m["yaw"] / 2), "w": math.cos(m["yaw"] / 2)},
+                    },
+                    "covariance": [0.0] * 36,
+                },
+                "twist": {
+                    "twist": {
+                        "linear": {"x": m["v"], "y": 0.0, "z": 0.0},
+                        "angular": {"x": 0.0, "y": 0.0, "z": m["w"]},
+                    },
+                    "covariance": [0.0] * 36,
+                },
+            }
+        if topic == "/imu/data":
+            m = self._integrate()
+            now = time.time()
+            return {
+                "header": {"stamp": {"secs": int(now), "nsecs": int((now % 1) * 1e9)}, "frame_id": "imu", "seq": 0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(m["yaw"] / 2), "w": math.cos(m["yaw"] / 2)},
+                "orientation_covariance": [0.0] * 9,
+                "angular_velocity": {"x": 0.0, "y": 0.0, "z": m["w"]},
+                "angular_velocity_covariance": [0.0] * 9,
+                "linear_acceleration": {"x": 0.0, "y": 0.0, "z": 9.81},
+                "linear_acceleration_covariance": [0.0] * 9,
+            }
+        if topic == "/interface_management/robot_status":
+            m = self._integrate()
+            return {
+                "linear_velocity": m["v"],
+                "angular_velocity": m["w"],
+                "fault_code": 0,
+                "base_state": 0,
+                "control_mode": 1,
+            }
+        return None
 
     async def _answer(self, ws, msg: dict) -> None:
         service, args = msg.get("service"), msg.get("args") or {}
@@ -507,11 +577,13 @@ def main() -> None:
     parser.add_argument("--ws-port", type=int, default=9090)
     parser.add_argument("-v", "--verbose", action="store_true", help="print every request")
     parser.add_argument("--navigation-off", action="store_true", help="start with navigation stopped")
+    parser.add_argument("--motion-topic", default="/cmd_vel", help="topic that moves the simulated base")
     args = parser.parse_args()
 
     fake = FakeNavis(args.http_port, args.ws_port, verbose=args.verbose)
     if args.navigation_off:
         fake.set_navigation(False)
+    fake.motion_topic = args.motion_topic
     fake.start()
     print(f"Fake Navis: http://127.0.0.1:{fake.http_port}  ws://127.0.0.1:{fake.ws_port}  (Ctrl-C to stop)")
     try:
