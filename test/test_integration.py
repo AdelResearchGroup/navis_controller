@@ -13,8 +13,9 @@ import rclpy
 from fake_navis_server import FAKE_PNG, FakeNavis
 from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry
-from navis_msgs.msg import SlamStatus, TaskPoint
+from navis_msgs.msg import NavigationStatus, SlamStatus, Task, TaskPoint
 from navis_msgs.srv import (
+    DeleteTask,
     ExportMap,
     GetChargePoint,
     GetMapImage,
@@ -25,6 +26,7 @@ from navis_msgs.srv import (
     NavInput,
     PixelToMap,
     RunRealtimeTask,
+    RunTask,
     SetChargeLevel,
     SetTask,
 )
@@ -180,6 +182,7 @@ def test_run_realtime_task_payload(h):
     point.pose.orientation.w = math.cos(math.pi / 4)
     request = RunRealtimeTask.Request(mode="point", loop_time=2, points=[point])
     res = h.call(RunRealtimeTask, "/navis/run_realtime_task", request)
+    h.fake.cancel_task()  # only the payload matters here; do not drive the simulated base away
     assert res.success, res.message
     body = h.fake.http_bodies("POST", "/realtime_task")[-1]
     assert body["mode"] == "point" and body["loopTime"] == 2
@@ -248,8 +251,9 @@ def test_lazy_subscription(h):
         msg = received[0]
         assert msg.header.frame_id == "map"  # "/map" from Navis
         assert msg.child_frame_id == "base_link"
-        assert msg.pose.pose.position.x == pytest.approx(1.5)
-        assert msg.twist.twist.linear.x == pytest.approx(0.1)
+        x, y, _, _, _ = h.fake.map_pose()  # the simulated base is standing still
+        assert msg.pose.pose.position.x == pytest.approx(x)
+        assert msg.pose.pose.position.y == pytest.approx(y)
     finally:
         h.client.destroy_subscription(sub)
     assert wait_for(lambda: "/odom" not in h.fake.subscriptions, timeout=4.0)
@@ -458,6 +462,142 @@ def test_initialpose(h):
         assert len(sent["pose"]["covariance"]) == 36
     finally:
         h.client.destroy_publisher(pub)
+
+
+# ----------------------------------------------------------------------------------------------
+# Navigation to a pose (the fake simulates the base driving to each task point)
+# ----------------------------------------------------------------------------------------------
+
+
+def yaw_of(q) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+def pose_of(odom: Odometry) -> tuple[float, float, float]:
+    p = odom.pose.pose
+    return p.position.x, p.position.y, yaw_of(p.orientation)
+
+
+def task_point(x: float, y: float, yaw: float) -> TaskPoint:
+    point = TaskPoint()
+    point.pose.position.x = x
+    point.pose.position.y = y
+    point.pose.orientation.z = math.sin(yaw / 2)
+    point.pose.orientation.w = math.cos(yaw / 2)
+    point.point_type = TaskPoint.POINT_TYPE_NAVIGATION
+    point.index = 1
+    point.is_new = True
+    return point
+
+
+class Navigation:
+    """Collects /navis/odom (map pose) and global_status while a test drives the simulated base."""
+
+    def __init__(self, h):
+        self.h = h
+        h.fake.set_navigation(True, "office")
+        self._odom_sub, self.odom = h.collect(Odometry, "/navis/odom")
+        self._status_sub, self.status = h.collect(NavigationStatus, "/navis/run_management/global_status")
+        assert wait_for(lambda: self.odom and self.status, timeout=4.0), "no /odom or global_status"
+        self.mark = 0
+
+    def start(self) -> None:
+        """Call right before sending a task: later checks only look at status messages after this."""
+        self.mark = len(self.status)
+
+    def saw(self, status: int) -> bool:
+        return any(s.status == status for s in self.status[self.mark :])
+
+    def finished(self, status: int, timeout: float) -> bool:
+        return wait_for(
+            lambda: self.saw(NavigationStatus.TASK_IN_PROGRESS) and self.status[-1].status == status, timeout
+        )
+
+    def standstill_pose(self) -> tuple[float, float, float]:
+        def still():
+            t = self.odom[-1].twist.twist
+            return t.linear.x == 0.0 and t.angular.z == 0.0
+
+        assert wait_for(still, timeout=2.0), "the simulated base did not stop"
+        time.sleep(0.15)  # a fresh message after the stop
+        return pose_of(self.odom[-1])
+
+    def close(self) -> None:
+        self.h.fake.cancel_task()
+        self.h.client.destroy_subscription(self._odom_sub)
+        self.h.client.destroy_subscription(self._status_sub)
+
+
+def assert_at(pose, goal, xy_tol: float = 0.05, yaw_tol: float = math.radians(2.0)) -> None:
+    x, y, yaw = pose
+    gx, gy, gyaw = goal
+    assert math.hypot(gx - x, gy - y) < xy_tol, f"ended at ({x:.3f}, {y:.3f}), goal ({gx:.3f}, {gy:.3f})"
+    heading_error = math.atan2(math.sin(gyaw - yaw), math.cos(gyaw - yaw))
+    assert abs(heading_error) < yaw_tol, f"heading {math.degrees(yaw):.1f} deg, goal {math.degrees(gyaw):.1f} deg"
+
+
+def test_realtime_task_reaches_pose(h):
+    nav = Navigation(h)
+    try:
+        x, y, _ = pose_of(nav.odom[-1])
+        goal = (x + 0.6, y - 0.4, math.radians(-120.0))
+        nav.start()
+        request = RunRealtimeTask.Request(mode="point", points=[task_point(*goal)])
+        res = h.call(RunRealtimeTask, "/navis/run_realtime_task", request)
+        assert res.success, res.message
+        assert nav.finished(NavigationStatus.TASK_COMPLETED, timeout=15.0), "task did not complete"
+        assert_at(nav.standstill_pose(), goal)
+    finally:
+        nav.close()
+
+
+def test_stored_task_reaches_pose_at_its_speed(h):
+    nav = Navigation(h)
+    task = Task(task_name="waypoint_test", map_name="office", mode=Task.MODE_POINT, speed=0.3)
+    task.evadible = Task.OBSTACLE_STOP
+    try:
+        x, y, yaw = pose_of(nav.odom[-1])
+        goal = (x + 1.0 * math.cos(yaw), y + 1.0 * math.sin(yaw), yaw + math.radians(90.0))  # 1 m ahead, then left
+        task.points = [task_point(*goal)]
+        assert h.call(SetTask, "/navis/set_task", SetTask.Request(task=task)).success
+        nav.start()
+        res = h.call(RunTask, "/navis/run_task", RunTask.Request(map_name="office", task_name="waypoint_test"))
+        assert res.success, res.message
+        assert nav.finished(NavigationStatus.TASK_COMPLETED, timeout=15.0), "task did not complete"
+        assert_at(nav.standstill_pose(), goal)
+        peak = max(abs(m.twist.twist.linear.x) for m in nav.odom)
+        assert 0.2 < peak <= 0.3 + 1e-6, f"peak speed {peak:.3f} m/s, task speed 0.3 m/s"
+    finally:
+        nav.close()
+        h.call(DeleteTask, "/navis/delete_task", DeleteTask.Request(map_name="office", task_name="waypoint_test"))
+    assert ("office", "waypoint_test") not in h.fake.tasks
+
+
+def test_cancel_stops_navigation(h):
+    nav = Navigation(h)
+    try:
+        x, y, _ = pose_of(nav.odom[-1])
+        nav.start()
+        request = RunRealtimeTask.Request(mode="point", points=[task_point(x + 5.0, y, 0.0)])
+        assert h.call(RunRealtimeTask, "/navis/run_realtime_task", request).success
+        assert wait_for(lambda: nav.saw(NavigationStatus.TASK_IN_PROGRESS) and nav.odom[-1].twist.twist.linear.x > 0)
+        assert h.call(Trigger, "/navis/cancel_task").success
+        assert nav.finished(NavigationStatus.TASK_CANCELLED, timeout=3.0)
+        x_end, _, _ = nav.standstill_pose()
+        assert x_end < x + 4.0
+    finally:
+        nav.close()
+
+
+def test_task_rejected_without_navigation(h):
+    h.fake.set_navigation(False)
+    try:
+        request = RunRealtimeTask.Request(mode="point", points=[task_point(0.0, 0.0, 0.0)])
+        res = h.call(RunRealtimeTask, "/navis/run_realtime_task", request)
+        assert not res.success
+        assert "navigation is not running" in res.message
+    finally:
+        h.fake.set_navigation(True, "office")
 
 
 def test_reconnect(h):

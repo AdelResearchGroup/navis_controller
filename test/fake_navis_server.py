@@ -1,8 +1,16 @@
 """A small stand-in for the Navis HTTP and websocket APIs, for testing without a robot.
 
 It answers with the example data from the Navis user manual and records everything it receives,
-so tests can check what the bridge nodes sent. It does not simulate the robot: nothing moves, and
-navigation starts and stops instantly (``/slam_status`` follows slam_operate and /input/op).
+so tests can check what the bridge nodes sent. Navigation starts and stops instantly
+(``/slam_status`` follows slam_operate and /input/op).
+
+It also simulates a very simple base: velocity commands on ``motion_topic`` move it, and while
+navigation is running a real-time task (/realtime_task) or a stored task (/run_list_task) drives it
+to each task point in turn (turn towards the point, drive, turn to the heading) and reports progress
+on /run_management/global_status and /run_management/task_status. /odom (map pose) and /odom_raw
+(pose since startup) follow the simulated base; /initialpose re-localizes it, and
+/run_management/navi_task/cancel cancels the task. Obstacles, speed ramps and loops are not
+simulated.
 
 Use from tests:
 
@@ -80,21 +88,6 @@ TOPIC_MESSAGES = {
         "mapping_2d": {"state": False, "name": ""},
         "record": {"state": False, "name": ""},
     },
-    "/odom": {
-        "header": {"stamp": {"secs": 1681805920, "nsecs": 64378373}, "frame_id": "/map", "seq": 1098806},
-        "child_frame_id": "base_link",
-        "pose": {
-            "pose": {
-                "position": {"x": 1.5, "y": -2.0, "z": 0.0},
-                "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
-            },
-            "covariance": [0.0] * 36,
-        },
-        "twist": {
-            "twist": {"linear": {"x": 0.1, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": 0.0}},
-            "covariance": [0.0] * 36,
-        },
-    },
     "/interface_management/BMS_status": {
         "batteryCurrent": -1.5,
         "SOH": 98,
@@ -102,8 +95,46 @@ TOPIC_MESSAGES = {
         "batteryTemperature": 25.0,
         "batteryVoltage": 26.4,
     },
-    "/run_management/global_status": {"map_name": "office", "status": 1, "text": ""},
+    "/run_management/global_status": {"map_name": "office", "status": 0, "text": ""},
 }
+
+# Simulated base and navigation
+START_POSE = (1.5, -2.0, 0.0)  # map pose (x, y, yaw) at startup
+NAV_LINEAR = 0.5  # m/s, speed of a real-time task (stored tasks use their own speed)
+NAV_ANGULAR = 1.0  # rad/s
+NAV_XY_TOLERANCE = 0.03  # m
+NAV_YAW_TOLERANCE = math.radians(1.0)
+NAV_PERIOD = 0.02  # s, control period of the simulated navigation
+
+# global_status codes (navis_msgs/NavigationStatus)
+WAITING_FOR_TASK, TASK_IN_PROGRESS, TASK_CANCELLED, TASK_COMPLETED = 0, 1, 2, 3
+
+
+def _wrap(a: float) -> float:
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def _stamp() -> dict:
+    now = time.time()
+    return {"secs": int(now), "nsecs": int((now % 1) * 1e9)}
+
+
+def _odometry(frame_id: str, x: float, y: float, yaw: float, v: float, w: float) -> dict:
+    return {
+        "header": {"stamp": _stamp(), "frame_id": frame_id, "seq": 0},
+        "child_frame_id": "base_link",
+        "pose": {
+            "pose": {
+                "position": {"x": x, "y": y, "z": 0.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(yaw / 2), "w": math.cos(yaw / 2)},
+            },
+            "covariance": [0.0] * 36,
+        },
+        "twist": {
+            "twist": {"linear": {"x": v, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": w}},
+            "covariance": [0.0] * 36,
+        },
+    }
 
 
 def _standard(data="", ok=True, msg=None) -> dict:
@@ -128,6 +159,7 @@ class FakeNavis:
         self.echo_ids = True  # echo the call_service "id" in service_response
         self.auth_error_as_http_401 = False  # reject bad tokens with HTTP 401 instead of code 1012
         self.motion_topic = "/cmd_vel"  # velocity commands on this topic move the simulated base
+        self.task_theta_in_degrees = True  # units of task point "theta" (the manual's examples use degrees)
         self.service_delay: Callable[[str, dict], float] = lambda service, args: 0.0
 
         self.valid_tokens: set[str] = set()
@@ -137,6 +169,8 @@ class FakeNavis:
         self._conns: list[dict] = []
         self._motion_lock = threading.Lock()
         self._motion = {"x": 0.0, "y": 0.0, "yaw": 0.0, "v": 0.0, "w": 0.0, "t": time.monotonic()}
+        self._map_offset = START_POSE  # map pose of the odom_raw origin (changed by /initialpose)
+        self._nav: Optional[dict] = None  # the running task: name, points [(x, y, yaw)], index, speed
         self._http: Optional[ThreadingHTTPServer] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws_server = None
@@ -154,7 +188,9 @@ class FakeNavis:
 
         async def serve():
             # websockets >= 14 needs a running loop when serve() is constructed
-            return await websockets.serve(self._ws_handler, "127.0.0.1", self._ws_port_req, max_size=None)
+            server = await websockets.serve(self._ws_handler, "127.0.0.1", self._ws_port_req, max_size=None)
+            self._navigator_task = asyncio.ensure_future(self._navigator())
+            return server
 
         def run():
             asyncio.set_event_loop(self._loop)
@@ -181,6 +217,7 @@ class FakeNavis:
         if self._loop is not None and self._ws_server is not None:
 
             async def shutdown():
+                self._navigator_task.cancel()
                 self._ws_server.close()
                 await self._ws_server.wait_closed()
 
@@ -268,6 +305,9 @@ class FakeNavis:
             ("GET", "/get_world/positon"): self._map_to_pixel,
             ("GET", "/get_tasks"): self._get_task,
             ("POST", "/set_task"): self._set_task,
+            ("DELETE", "/delete_task"): self._delete_task,
+            ("POST", "/realtime_task"): self._realtime_task,
+            ("POST", "/run_list_task"): self._run_list_task,
             ("GET", "/version_info"): lambda q, b: self._json(
                 _standard(
                     [
@@ -311,9 +351,6 @@ class FakeNavis:
             "/rename_map",
             "/delete_map",
             "/upload_map_zip",
-            "/delete_task",
-            "/realtime_task",
-            "/run_list_task",
             "/add_camera",
             "/set_camera",
             "/delete_camera",
@@ -330,6 +367,10 @@ class FakeNavis:
         nav = {"state": running, "name": map_name if running else "", "task": ""}
         status = dict(self.topic_messages["/slam_status"], nav=nav)
         self.topic_messages["/slam_status"] = status
+        if not running and self._nav is not None:
+            self._nav = None
+            self._set_velocity(0.0, 0.0)
+        self._set_global_status(WAITING_FOR_TASK)
 
     def _operate(self, op_type, id_type, map_name) -> None:
         if id_type == "navigation" and op_type in ("start", "stop"):
@@ -386,6 +427,25 @@ class FakeNavis:
         self.tasks[(body.get("mapName"), body.get("editedName") or body.get("taskName"))] = body
         return self._json(_standard())
 
+    def _delete_task(self, query, body):
+        self.tasks.pop((query.get("mapName"), query.get("taskName")), None)
+        return self._json(_standard())
+
+    def _realtime_task(self, query, body):
+        body = body or {}
+        return self._start_task("realtime", body.get("points") or [], NAV_LINEAR)
+
+    def _run_list_task(self, query, body):
+        body = body or {}
+        map_name = body.get("mapName")
+        task = self.tasks.get((map_name, body.get("taskName")))
+        if task is None:
+            return self._json(_standard(ok=False, msg="task not found"))
+        if map_name != self.topic_messages["/slam_status"]["nav"]["name"]:
+            return self._json(_standard(ok=False, msg=f"navigation is not running on map {map_name}"))
+        speed = float(task.get("speed") or NAV_LINEAR)
+        return self._start_task(task.get("taskName"), task.get("points") or [], speed)
+
     # ------------------------------------------------------------------ websocket
 
     async def _ws_handler(self, ws, path=None):  # path: websockets < 10.1 passes it
@@ -414,6 +474,10 @@ class FakeNavis:
                     conn["subs"].discard(msg.get("topic"))
                 elif op == "publish" and msg.get("topic") == self.motion_topic:
                     self._command(msg.get("msg") or {})
+                elif op == "publish" and msg.get("topic") == "/initialpose":
+                    self._relocalize(msg.get("msg") or {})
+                elif op == "publish" and msg.get("topic") == "/run_management/navi_task/cancel":
+                    self.cancel_task()
                 elif op == "call_service":
                     asyncio.ensure_future(self._answer(ws, msg))
         except websockets.ConnectionClosed:
@@ -448,34 +512,134 @@ class FakeNavis:
             m["y"] += m["v"] * math.sin(m["yaw"]) * dt
             return dict(m)
 
-    def _command(self, msg: dict) -> None:
+    def _set_velocity(self, v: float, w: float) -> None:
         self._integrate()
         with self._motion_lock:
-            self._motion["v"] = float((msg.get("linear") or {}).get("x") or 0.0)
-            self._motion["w"] = float((msg.get("angular") or {}).get("z") or 0.0)
+            self._motion["v"], self._motion["w"] = v, w
+
+    def _command(self, msg: dict) -> None:
+        v = float((msg.get("linear") or {}).get("x") or 0.0)
+        w = float((msg.get("angular") or {}).get("z") or 0.0)
+        self._set_velocity(v, w)
+
+    def map_pose(self) -> tuple[float, float, float, float, float]:
+        """The simulated base in the map: x, y, yaw, v, w."""
+        m = self._integrate()
+        ox, oy, oyaw = self._map_offset
+        x = ox + math.cos(oyaw) * m["x"] - math.sin(oyaw) * m["y"]
+        y = oy + math.sin(oyaw) * m["x"] + math.cos(oyaw) * m["y"]
+        return x, y, _wrap(oyaw + m["yaw"]), m["v"], m["w"]
+
+    def _relocalize(self, msg: dict) -> None:
+        """/initialpose: move the map offset so that the base is at the given map pose."""
+        pose = (msg.get("pose") or {}).get("pose") or {}
+        p, q = pose.get("position") or {}, pose.get("orientation") or {}
+        qx, qy, qz, qw = (float(q.get(k) or 0.0) for k in ("x", "y", "z", "w"))
+        yaw = math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz))
+        m = self._integrate()
+        oyaw = yaw - m["yaw"]
+        ox = float(p.get("x") or 0.0) - (math.cos(oyaw) * m["x"] - math.sin(oyaw) * m["y"])
+        oy = float(p.get("y") or 0.0) - (math.sin(oyaw) * m["x"] + math.cos(oyaw) * m["y"])
+        self._map_offset = (ox, oy, oyaw)
+
+    # ------------------------------------------------------------------ simulated navigation
+
+    def _set_global_status(self, status: int, text: str = "") -> None:
+        map_name = self.topic_messages["/slam_status"]["nav"]["name"]
+        self.topic_messages["/run_management/global_status"] = {"map_name": map_name, "status": status, "text": text}
+
+    def _set_task_status(self, reached: bool) -> None:
+        nav = self._nav
+        self.topic_messages["/run_management/task_status"] = {
+            "task_name": nav["name"],
+            "task_type": "MUTIPOINT",
+            "total_looptimes": 1,
+            "loop_index": 1,
+            "task_index": nav["index"],
+            "total_tasks": len(nav["points"]),
+            "countdown": 0,
+            "isGoalReach": reached,
+        }
+
+    @property
+    def navigation_status(self) -> int:
+        return self.topic_messages["/run_management/global_status"]["status"]
+
+    def _start_task(self, name: str, points: list, speed: float):
+        if not self.topic_messages["/slam_status"]["nav"]["state"]:
+            return self._json(_standard(ok=False, msg="navigation is not running"))
+        if not points:
+            return self._json(_standard(ok=False, msg="no task points"))
+        goals = []
+        for p in points:
+            pos = p.get("position") or {}
+            theta = float(pos.get("theta") or 0.0)
+            goals.append(
+                (
+                    float(pos.get("x") or 0.0),
+                    float(pos.get("y") or 0.0),
+                    _wrap(math.radians(theta) if self.task_theta_in_degrees else theta),
+                )
+            )
+        self._nav = {"name": name, "points": goals, "index": 0, "speed": max(0.1, min(1.5, speed))}
+        self._set_task_status(False)
+        self._set_global_status(TASK_IN_PROGRESS)
+        return self._json(_standard())
+
+    def cancel_task(self) -> None:
+        if self._nav is not None:
+            self._nav = None
+            self._set_velocity(0.0, 0.0)
+            self._set_global_status(TASK_CANCELLED, "task cancelled")
+
+    async def _navigator(self) -> None:
+        while True:
+            await asyncio.sleep(NAV_PERIOD)
+            try:
+                self._navigate_step()
+            except Exception as e:  # noqa: BLE001
+                self._log(f"navigation step failed: {e}")
+
+    def _navigate_step(self) -> None:
+        """One control step: turn towards the point, drive to it, then turn to its heading."""
+        nav = self._nav
+        if nav is None:
+            return
+        x, y, yaw, _, _ = self.map_pose()
+        gx, gy, gyaw = nav["points"][nav["index"]]
+        dist = math.hypot(gx - x, gy - y)
+
+        def turn(error: float) -> float:
+            w = max(-NAV_ANGULAR, min(NAV_ANGULAR, 3.0 * error))
+            return math.copysign(max(abs(w), 0.05), error)
+
+        if dist > NAV_XY_TOLERANCE:
+            bearing_error = _wrap(math.atan2(gy - y, gx - x) - yaw)
+            if abs(bearing_error) > math.radians(20.0):
+                self._set_velocity(0.0, turn(bearing_error))
+            else:
+                v = min(nav["speed"], max(0.05, dist))
+                self._set_velocity(v, max(-NAV_ANGULAR, min(NAV_ANGULAR, 2.0 * bearing_error)))
+            return
+        heading_error = _wrap(gyaw - yaw)
+        if abs(heading_error) > NAV_YAW_TOLERANCE:
+            self._set_velocity(0.0, turn(heading_error))
+            return
+        self._set_velocity(0.0, 0.0)  # point reached
+        self._set_task_status(True)
+        if nav["index"] + 1 < len(nav["points"]):
+            nav["index"] += 1
+            self._set_task_status(False)
+        else:
+            self._nav = None
+            self._set_global_status(TASK_COMPLETED, "task completed")
 
     def _dynamic_message(self, topic: str):
         if topic == "/odom_raw":
             m = self._integrate()
-            now = time.time()
-            return {
-                "header": {"stamp": {"secs": int(now), "nsecs": int((now % 1) * 1e9)}, "frame_id": "odom", "seq": 0},
-                "child_frame_id": "base_link",
-                "pose": {
-                    "pose": {
-                        "position": {"x": m["x"], "y": m["y"], "z": 0.0},
-                        "orientation": {"x": 0.0, "y": 0.0, "z": math.sin(m["yaw"] / 2), "w": math.cos(m["yaw"] / 2)},
-                    },
-                    "covariance": [0.0] * 36,
-                },
-                "twist": {
-                    "twist": {
-                        "linear": {"x": m["v"], "y": 0.0, "z": 0.0},
-                        "angular": {"x": 0.0, "y": 0.0, "z": m["w"]},
-                    },
-                    "covariance": [0.0] * 36,
-                },
-            }
+            return _odometry("odom", m["x"], m["y"], m["yaw"], m["v"], m["w"])
+        if topic == "/odom":  # map pose (Navis sends the ROS 1 "/map")
+            return _odometry("/map", *self.map_pose())
         if topic == "/imu/data":
             m = self._integrate()
             now = time.time()
@@ -578,12 +742,16 @@ def main() -> None:
     parser.add_argument("-v", "--verbose", action="store_true", help="print every request")
     parser.add_argument("--navigation-off", action="store_true", help="start with navigation stopped")
     parser.add_argument("--motion-topic", default="/cmd_vel", help="topic that moves the simulated base")
+    parser.add_argument(
+        "--theta-radians", action="store_true", help="read task point theta as radians (default: degrees)"
+    )
     args = parser.parse_args()
 
     fake = FakeNavis(args.http_port, args.ws_port, verbose=args.verbose)
     if args.navigation_off:
         fake.set_navigation(False)
     fake.motion_topic = args.motion_topic
+    fake.task_theta_in_degrees = not args.theta_radians
     fake.start()
     print(f"Fake Navis: http://127.0.0.1:{fake.http_port}  ws://127.0.0.1:{fake.ws_port}  (Ctrl-C to stop)")
     try:

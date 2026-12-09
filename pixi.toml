@@ -17,6 +17,8 @@ test-robot = { cmd = "colcon test --base-paths . ../navis_msgs --packages-select
 launch = "ros2 launch navis_controller navis.launch.py"
 # Interactive low-speed motion check on the robot (see tools/motion_check.py). Stand next to the robot.
 motion-check = "python tools/motion_check.py"
+# Interactive navigation to a map pose on the robot (see tools/waypoint_check.py). Stand next to the robot.
+waypoint-check = "python tools/waypoint_check.py"
 fake-navis = "python test/fake_navis_server.py --http-port 8880 --ws-port 9090 -v"
 format = "ruff format"
 lint = "ruff check"

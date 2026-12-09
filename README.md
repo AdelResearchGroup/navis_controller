@@ -31,6 +31,7 @@ pixi shell            # shell with ROS and install/ sourced
 | `pixi run pytest` | run the tests directly (after a build) |
 | `pixi run launch` | `ros2 launch navis_controller navis.launch.py` (append launch args) |
 | `pixi run fake-navis` | fake Navis server on ports 8880/9090; launch with `robot_ip:=127.0.0.1` |
+| `pixi run motion-check` / `waypoint-check` | interactive motion checks on the robot (see [Tests on the robot](#tests-on-the-robot)) |
 | `pixi run format` / `lint` | ruff |
 
 On Windows, building `navis_msgs` needs Visual Studio 2022 (or Build Tools) with the C++ workload.
@@ -235,7 +236,7 @@ for every push and pull request; run `pixi run style` to fix formatting before p
 | File | What it checks |
 |---|---|
 | `test/test_conversions.py` | Navis JSON ↔ ROS 2 conversion: headers and frames, base64 data, null → NaN, CameraInfo fields, Navis-specific messages, task theta units |
-| `test/test_integration.py` | both nodes against the fake server: login and re-login, service calls, lazy topic subscription, heartbeat, concurrent service calls, `cmd_vel` gating, reconnection |
+| `test/test_integration.py` | both nodes against the fake server: login and re-login, service calls, lazy topic subscription, heartbeat, concurrent service calls, `cmd_vel` gating, reconnection, navigation to a pose (real-time and stored tasks, task speed, cancel) |
 | `test/test_robot.py` | both nodes against a real Navis, without moving the base (skipped unless `NAVIS_ROBOT_IP` is set, see below) |
 | `test/fake_navis_server.py` | fake Navis HTTP + websocket server used by the integration tests |
 | `test/navis_test_utils.py` | helpers shared by the integration and robot tests |
@@ -248,8 +249,12 @@ ros2 launch navis_controller navis.launch.py robot_ip:=127.0.0.1
 ```
 
 It answers with the example data from the Navis manual (map `office`, task `p1`) and prints every
-request with `-v`. It does not simulate the robot, so these tests do not replace checks on the real
-hardware, such as task heading units and whether `/cmd_vel` moves the base.
+request with `-v`. It simulates a very simple base: velocity commands on `--motion-topic` move it,
+and while navigation runs, a real-time or stored task drives it to each point (turn, drive, turn to
+the heading) and reports progress on `global_status` and `task_status`. `/odom`, `/odom_raw`,
+`/initialpose` and task cancel follow it. Obstacles, localization and the real controller are not
+simulated, so these tests do not replace checks on the real hardware, such as task heading units
+(`--theta-radians` makes the fake read them as radians) and whether `/cmd_vel` moves the base.
 
 ### Tests on the robot
 
@@ -316,3 +321,17 @@ which sends a stop. `--linear`, `--angular` and `--duration` change the pulses (
 0.3 rad/s, 2 s). The fake server simulates a base for trying the script without the robot:
 `pixi run fake-navis` (add `--motion-topic /run_management/virtual_joy` to test the fallback), then
 `pixi run motion-check --robot-ip 127.0.0.1`.
+
+### Waypoint check (moves the robot)
+
+`tools/waypoint_check.py` navigates the robot to a pose on a map and measures how well it arrives
+(position and heading error, path, speed). It also settles whether Navis reads task headings in degrees
+or radians. Like the motion check, it is interactive and not part of the test suite:
+
+```bash
+pixi run waypoint-check --robot-ip 192.168.6.102 --map office --goal 2.0 1.5 90   # map pose: x, y (m), heading (deg)
+pixi run waypoint-check --robot-ip 192.168.6.102 --relative 1.0 0.0 90            # 1 m ahead, then face left
+```
+
+See [docs/waypoint_check.md](docs/waypoint_check.md) for setup, options, how to read the output, the
+checks for a first run on a new robot, and how to try it against the fake server.
