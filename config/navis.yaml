@@ -19,6 +19,7 @@
     use_cbor: false
     use_navis_stamps: false
     map_frame: map
+    planner_frame: map_2d
     gnss_frame: gnss
     service_timeout: 30.0
     reconnect_delay: 2.0

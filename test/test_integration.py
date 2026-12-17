@@ -11,22 +11,26 @@ import time
 import pytest
 import rclpy
 from fake_navis_server import FAKE_PNG, FakeNavis
-from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+from geometry_msgs.msg import Point32, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry
-from navis_msgs.msg import NavigationStatus, SlamStatus, Task, TaskPoint
+from navis_msgs.msg import Area, NavigationStatus, SlamStatus, Task, TaskPoint
 from navis_msgs.srv import (
     DeleteTask,
     ExportMap,
+    GetAreas,
     GetChargePoint,
+    GetCostmap,
     GetMapImage,
     GetMapInfo,
     GetMapList,
     GetTask,
     GetVersions,
+    MakePlan,
     NavInput,
     PixelToMap,
     RunRealtimeTask,
     RunTask,
+    SetAreas,
     SetChargeLevel,
     SetTask,
 )
@@ -311,6 +315,79 @@ def test_charging_services(h):
     )
     assert res.success and (res.min_charge_level, res.max_charge_level) == (20, 90)
     assert h.call(Trigger, "/navis/set_charge_point").success
+
+
+def square(name, x, y, half=0.125, is_block=True):
+    corners = ((-half, -half), (half, -half), (half, half), (-half, half))
+    return Area(
+        id=name, title=name, is_block=is_block, enable=True, points=[Point32(x=x + a, y=y + b) for a, b in corners]
+    )
+
+
+def plan(h, start, goal, frame="map"):
+    request = MakePlan.Request()
+    for pose, (x, y) in ((request.start, start), (request.goal, goal)):
+        pose.header.frame_id = frame
+        pose.pose.position.x, pose.pose.position.y = x, y
+    return h.call(MakePlan, "/navis/make_plan", request)
+
+
+@pytest.fixture
+def navigating(h):
+    h.fake.set_navigation(True, "office")
+    yield
+    h.fake.set_navigation(False)
+    h.fake.areas.clear()
+
+
+def test_areas_round_trip_and_replace(h):
+    try:
+        for areas in ([square("a", 1.0, 2.0), square("b", -1.0, 0.5, is_block=False)], [square("c", 0.0, 0.0)], []):
+            res = h.call(SetAreas, "/navis/set_areas", SetAreas.Request(map_name="office", areas=areas))
+            assert res.success, res.message
+            res = h.call(GetAreas, "/navis/get_areas", GetAreas.Request(map_name="office"))
+            assert res.success
+            assert res.areas == areas
+        assert h.call(GetAreas, "/navis/get_areas", GetAreas.Request(map_name="other")).areas == []
+    finally:
+        h.fake.areas.clear()
+
+
+def test_bad_areas_are_rejected(h):
+    sent = len(h.fake.service_calls("/map_layer/set_areas"))
+    assert not h.call(SetAreas, "/navis/set_areas", SetAreas.Request(map_name="")).success
+    line = Area(id="line", points=[Point32(), Point32(x=1.0)])
+    res = h.call(SetAreas, "/navis/set_areas", SetAreas.Request(map_name="office", areas=[line]))
+    assert not res.success and "line" in res.message
+    assert len(h.fake.service_calls("/map_layer/set_areas")) == sent
+
+
+def test_blocked_area_in_costmap_and_plan(h, navigating):
+    def cost(x, y):
+        res = h.call(GetCostmap, "/navis/get_costmap")
+        assert res.success, res.message
+        grid = res.costmap
+        assert grid.header.frame_id == "map"
+        col = int((x - grid.info.origin.position.x) / grid.info.resolution)
+        row = int((y - grid.info.origin.position.y) / grid.info.resolution)
+        return grid.data[row * grid.info.width + col]
+
+    assert cost(2.0, 1.0) == 0
+    res = plan(h, (0.0, 1.0), (4.0, 1.0))
+    assert res.success and res.plan.poses[-1].pose.position.x == pytest.approx(4.0)
+    assert h.call(
+        SetAreas, "/navis/set_areas", SetAreas.Request(map_name="office", areas=[square("a", 2.0, 1.0)])
+    ).success
+    assert (cost(2.0, 1.0), cost(1.0, 2.0)) == (99, 0)  # x and y are not mixed up
+    res = plan(h, (0.0, 1.0), (4.0, 1.0))
+    assert not res.success and res.message == "no path found"
+    assert wait_for(lambda: "/move_base/global_costmap/costmap" not in h.fake.subscriptions)
+
+
+def test_make_plan_errors(h, navigating):
+    assert "odom" in plan(h, (0.0, 0.0), (1.0, 0.0), frame="odom").message
+    h.fake.set_navigation(False)
+    assert "make_plan failed" in plan(h, (0.0, 0.0), (1.0, 0.0)).message
 
 
 def test_cancel_task(h):

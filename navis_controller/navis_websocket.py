@@ -25,6 +25,10 @@ Services:
     navis/get_charge_point        navis_msgs/srv/GetChargePoint  -> call /find_charger/get_charge_point
     navis/set_charging            std_srvs/srv/SetBool           -> call /find_charger/set_charge
     navis/set_charge_level        navis_msgs/srv/SetChargeLevel  -> call /find_charger/set_charge_level
+    navis/get_areas               navis_msgs/srv/GetAreas        -> call /map_layer/get_areas
+    navis/set_areas               navis_msgs/srv/SetAreas        -> call /map_layer/set_areas (replaces them all)
+    navis/get_costmap             navis_msgs/srv/GetCostmap      -> read /move_base/<global|local>_costmap/costmap once
+    navis/make_plan               navis_msgs/srv/MakePlan        -> call /move_base/make_plan (plans, does not drive)
     navis/enable_cmd_vel          std_srvs/srv/SetBool           enable/disable forwarding of navis/cmd_vel
 
 Velocity safety: navis/cmd_vel is only forwarded after navis/enable_cmd_vel, speeds are clamped to
@@ -47,9 +51,10 @@ from typing import Any, Callable, Optional
 import rclpy
 import websockets
 from builtin_interfaces.msg import Time
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
-from nav_msgs.msg import Odometry, Path
+from geometry_msgs.msg import Point32, PoseStamped, PoseWithCovarianceStamped, Twist
+from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from navis_msgs.msg import (
+    Area,
     DiskState,
     DiskStates,
     GnssStatus,
@@ -61,7 +66,7 @@ from navis_msgs.msg import (
     SlamStatus,
     TaskStatus,
 )
-from navis_msgs.srv import GetChargePoint, NavInput, SetChargeLevel
+from navis_msgs.srv import GetAreas, GetChargePoint, GetCostmap, MakePlan, NavInput, SetAreas, SetChargeLevel
 from rcl_interfaces.msg import Log, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
@@ -384,6 +389,37 @@ def _charge_point_pose(d: dict, frame_id: str) -> Optional[PoseStamped]:
     return m
 
 
+def _area_from_navis(d: dict) -> Area:
+    m = Area()
+    m.id = str(d.get("id") or "")
+    m.title = str(d.get("title") or "")
+    m.type = max(0, min(255, int(d.get("type") or 0)))
+    m.data = _float(d.get("data") or 0.0)
+    m.is_block = bool(d.get("isBlock", False))
+    m.enable = bool(d.get("enable", False))
+    m.points = [Point32(x=_float(p.get("x")), y=_float(p.get("y"))) for p in d.get("points") or []]
+    return m
+
+
+def _area_to_navis(m: Area) -> dict:
+    return {
+        "id": m.id,
+        "type": m.type,
+        "data": m.data,
+        "title": m.title,
+        "isBlock": m.is_block,
+        "enable": m.enable,
+        "points": [{"x": p.x, "y": p.y, "z": 0.0} for p in m.points],
+    }
+
+
+def _occupancy_grid(d: dict) -> OccupancyGrid:
+    """Like _generic, but the cells (hundreds of thousands) skip the per-value conversion."""
+    m = fill_message(OccupancyGrid(), _normalize_ros1({k: v for k, v in d.items() if k != "data"}))
+    m.data = array.array("b", d.get("data") or [])
+    return m
+
+
 @dataclass
 class TopicSpec:
     navis_topic: str
@@ -415,6 +451,7 @@ class NavisWebsocketClient(Node):
         self.declare_parameter("use_cbor", False)  # CBOR for point clouds / scans / images
         self.declare_parameter("use_navis_stamps", False)  # False: restamp with local time on receipt
         self.declare_parameter("map_frame", "map")
+        self.declare_parameter("planner_frame", "map_2d")  # Navis's name for the map frame in /move_base
         self.declare_parameter("gnss_frame", "gnss")
         self.declare_parameter("service_timeout", 30.0)
         self.declare_parameter("reconnect_delay", 2.0)
@@ -434,6 +471,7 @@ class NavisWebsocketClient(Node):
             self._use_cbor = False
         self._use_navis_stamps = bool(self.get_parameter("use_navis_stamps").value)
         self._map_frame = self.get_parameter("map_frame").value
+        self._planner_frame = self.get_parameter("planner_frame").value
         self._gnss_frame = self.get_parameter("gnss_frame").value
         self._service_timeout = float(self.get_parameter("service_timeout").value)
         self._reconnect_delay = float(self.get_parameter("reconnect_delay").value)
@@ -523,6 +561,10 @@ class NavisWebsocketClient(Node):
             (SetBool, "navis/set_charging", self._set_charging_cb),
             (SetChargeLevel, "navis/set_charge_level", self._set_charge_level_cb),
             (SetBool, "navis/enable_cmd_vel", self._enable_cmd_vel_cb),
+            (GetAreas, "navis/get_areas", self._get_areas_cb),
+            (SetAreas, "navis/set_areas", self._set_areas_cb),
+            (GetCostmap, "navis/get_costmap", self._get_costmap_cb),
+            (MakePlan, "navis/make_plan", self._make_plan_cb),
         ]
         for srv_type, name, handler in services:
             self.create_service(srv_type, name, self._wrap(handler), callback_group=self._cb_group)
@@ -531,6 +573,10 @@ class NavisWebsocketClient(Node):
         self._lock = threading.Lock()
         self._pending: dict[str, _PendingCall] = {}
         self._call_ids = itertools.count(1)
+
+        # --- Topics read once for a service (costmaps) ------------------------------------------
+        self._once_lock = threading.Lock()  # one read at a time: they share the Navis subscription
+        self._once: Optional[tuple[str, threading.Event, list]] = None  # topic, done, [message]
 
         # --- Navis subscription management ----------------------------------------------------
         self._active_subs: set[str] = set()  # Navis topics currently subscribed on this connection
@@ -668,6 +714,12 @@ class NavisWebsocketClient(Node):
 
     def _handle_publish(self, data: dict) -> None:
         topic = data.get("topic")
+        once = self._once
+        if once is not None and topic == once[0]:
+            if not once[1].is_set():
+                once[2].append(data.get("msg") or {})
+                once[1].set()
+            return
         spec = self._specs.get(topic)
         if spec is None:
             return
@@ -868,6 +920,84 @@ class NavisWebsocketClient(Node):
         )
         response.min_charge_level = max(0, min(255, int(values.get("min_charge_level") or 0)))
         response.max_charge_level = max(0, min(255, int(values.get("max_charge_level") or 0)))
+
+    def _get_areas_cb(self, request: GetAreas.Request, response: GetAreas.Response):
+        if not request.map_name:
+            raise NavisError("map_name is empty")
+        response.success, response.message, values = self._call_checked(
+            "/map_layer/get_areas", "tools_msgs/getAreas", {"map_name": request.map_name}
+        )
+        response.areas = [_area_from_navis(a) for a in values.get("areas") or []]
+
+    def _set_areas_cb(self, request: SetAreas.Request, response: SetAreas.Response):
+        if not request.map_name:
+            raise NavisError("map_name is empty")
+        short = [a.id for a in request.areas if len(a.points) < 3]
+        if short:
+            raise NavisError(f"areas need at least 3 points: {', '.join(short)}")
+        # Navis 1.6.2 replaces the whole list whatever "action" is (0-3 checked on the robot, 2026-12-17).
+        args = {"action": 0, "map_name": request.map_name, "areas": [_area_to_navis(a) for a in request.areas]}
+        response.success, response.message, _ = self._call_checked("/map_layer/set_areas", "tools_msgs/setAreas", args)
+
+    def _read_once(self, topic: str, navis_type: str) -> dict:
+        """The next message of a Navis topic that is not republished. Each call subscribes anew: move_base sends
+        a whole costmap only to new subscribers (later changes go to <topic>_updates)."""
+        with self._once_lock:
+            done, received = threading.Event(), []
+            self._once = (topic, done, received)
+            try:
+                self._send({"op": "subscribe", "topic": topic, "type": navis_type})
+                if not done.wait(self._service_timeout):
+                    raise NavisError(f"nothing on {topic} within {self._service_timeout:.0f} s: is navigation running?")
+                return received[0]
+            finally:
+                self._once = None
+                try:
+                    self._send({"op": "unsubscribe", "topic": topic})
+                except NavisError:
+                    pass  # disconnected: the subscription is gone too
+
+    def _get_costmap_cb(self, request: GetCostmap.Request, response: GetCostmap.Response):
+        name = request.name or GetCostmap.Request.GLOBAL
+        if name not in (GetCostmap.Request.GLOBAL, GetCostmap.Request.LOCAL):
+            raise NavisError(f"unknown costmap {name!r}")
+        grid = _occupancy_grid(self._read_once(f"/move_base/{name}_costmap/costmap", "nav_msgs/OccupancyGrid"))
+        if len(grid.data) != grid.info.width * grid.info.height:
+            raise NavisError(f"{name} costmap: {len(grid.data)} cells for {grid.info.width} x {grid.info.height}")
+        grid.header.frame_id = self._map_frame
+        response.costmap = grid
+        response.success = True
+        response.message = "success"
+
+    def _planner_pose(self, pose: PoseStamped) -> dict:
+        frame = pose.header.frame_id
+        if frame not in ("", self._map_frame, self._planner_frame):
+            raise NavisError(f"make_plan needs poses in {self._map_frame}, not {frame}")
+        p, q = pose.pose.position, pose.pose.orientation
+        return {
+            "header": {"frame_id": self._planner_frame},
+            "pose": {
+                "position": {"x": p.x, "y": p.y, "z": 0.0},
+                "orientation": {"x": q.x, "y": q.y, "z": q.z, "w": q.w},
+            },
+        }
+
+    def _make_plan_cb(self, request: MakePlan.Request, response: MakePlan.Response):
+        args = {
+            "start": self._planner_pose(request.start),
+            "goal": self._planner_pose(request.goal),
+            "tolerance": request.tolerance,
+        }
+        data = self._call_service("/move_base/make_plan", "nav_msgs/GetPlan", args)
+        if not data.get("result", False):
+            raise NavisError(f"make_plan failed: {data.get('values')}")
+        path = fill_message(Path(), _normalize_ros1(self._values(data).get("plan") or {}))
+        path.header.frame_id = self._map_frame
+        for pose in path.poses:
+            pose.header.frame_id = self._map_frame
+        response.plan = path
+        response.success = bool(path.poses)
+        response.message = "success" if response.success else "no path found"
 
     def _enable_cmd_vel_cb(self, request: SetBool.Request, response: SetBool.Response):
         self._cmd_vel_enabled = request.data

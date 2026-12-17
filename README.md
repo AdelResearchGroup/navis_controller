@@ -192,7 +192,23 @@ are always streamed. There is a delay of up to 1 s before the first message afte
 | `navis/get_charge_point` | `navis_msgs/srv/GetChargePoint` | read the charging point |
 | `navis/set_charging` | `std_srvs/srv/SetBool` | go charge / stop charging |
 | `navis/set_charge_level` | `navis_msgs/srv/SetChargeLevel` | auto-charge thresholds |
+| `navis/get_areas` | `navis_msgs/srv/GetAreas` | read a map's areas |
+| `navis/set_areas` | `navis_msgs/srv/SetAreas` | replace all of a map's areas, e.g. with keep-outs (see [Keep-out areas](#keep-out-areas)) |
+| `navis/get_costmap` | `navis_msgs/srv/GetCostmap` | read the global or local costmap once (navigation only) |
+| `navis/make_plan` | `navis_msgs/srv/MakePlan` | path from Navis's global planner, without driving it (navigation only) |
 | `navis/enable_cmd_vel` | `std_srvs/srv/SetBool` | enable/disable `navis/cmd_vel` forwarding (disabling sends a stop) |
+
+#### Keep-out areas
+
+An area with `is_block` and `enable` is an obstacle for the global planner. `set_areas` works while
+navigating, without reloading the map. Measured with Navis Board 1.6.2 (2026-12-17):
+
+- It replaces the map's whole list: read it first to keep areas someone else drew. An empty list removes all.
+- The areas are in the global costmap after about 2 s (gone after about 3.5 s), so success does not mean the
+  planner knows them yet: check `get_costmap` or `make_plan` before driving.
+- They are saved with the map and survive a navigation restart.
+- They do not appear in the local costmap. Whether the local planner keeps clear of them is not tested.
+- Only the outline is marked, plus the inflation around it.
 
 `cancel_task` is fire-and-forget because Navis does not reply to it. Check
 `navis/run_management/global_status` for the result.
@@ -206,6 +222,7 @@ are always streamed. There is a delay of up to 1 s before the first message afte
 | `use_cbor` | `false` | request CBOR for point clouds, scans and images (needs `cbor2`) |
 | `use_navis_stamps` | `false` | keep Navis timestamps instead of restamping with local time on receipt |
 | `map_frame` | `map` | frame for the charge point and the default initial pose frame |
+| `planner_frame` | `map_2d` | Navis's name of the map frame, sent with `make_plan` |
 | `gnss_frame` | `gnss` | frame of `GnssStatus.fix` |
 | `service_timeout` | `30.0` | max wait for a Navis service response (s) |
 | `reconnect_delay` | `2.0` | delay between reconnect attempts (s) |
@@ -298,7 +315,8 @@ headings are in degrees or radians; compare a task's heading with the Navis web 
 `tools/map_edit_check.py` collects what the map editor needs to know: the layout of the exported map
 ZIP, what the PNG pixel values mean, whether a renamed copy imports under its new name, whether an
 edited map can be re-uploaded while navigating on it, and whether `set_map`, `change_map` or only a
-navigation restart loads it (checked with an occupied marker square in Navis's occupancy grids). It
+navigation restart loads it (checked with an occupied marker square in Navis's occupancy grids). The
+`areas` stage tests Navis's keep-out areas (`/map_layer/set_areas`), which need no reload. It
 also measures relocalization after each reload, with and without the saved pose as a seed. It never
 touches `--map` itself: all writes go to a copy, `<map>_editcheck`, and every step that changes the
 robot's state asks first. It never moves the base.

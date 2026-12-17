@@ -6,7 +6,7 @@ the robot, then send back log/map_edit_check_<time>/report.md:
     pixi run map-edit-check --robot-ip 192.168.6.102 --map office
     pixi run map-edit-check --robot-ip 192.168.6.102 --map office --stages inspect export   # read-only
 
-It runs its own navis_http and navis_websocket bridges and goes through four stages. Stages 3 and 4
+It runs its own navis_http and navis_websocket bridges and goes through five stages. Stages 3 to 5
 ask before they change anything on the robot:
 
   1. inspect (read-only): software versions, maps, the topics and services Navis has (through
@@ -16,7 +16,11 @@ ask before they change anything on the robot:
   3. import (creates the test map <map>_editcheck, never touches --map): uploads a renamed copy and
      checks that it appears under the new name and comes back unchanged, re-imports it over itself,
      and renames it and back
-  4. reload (navigation restarts on the test map; the base does not move): draws an occupied marker
+  4. areas (navigation restarts on the test map; the base does not move): sets a blocked square with
+     Navis's /map_layer/set_areas while navigating and checks how soon it is in the costmaps, whether
+     the planner (make_plan, which only plans) goes around it, whether it survives a navigation
+     restart and whether an empty list removes it
+  5. reload (navigation restarts on the test map; the base does not move): draws an occupied marker
      square into the test map's PNG, re-uploads it while navigating, then tries the set_map and
      change_map hot swaps and a full navigation restart. After each one it checks whether the
      marker shows up in Navis's occupancy grids and how far it is inflated, and how relocalization
@@ -68,7 +72,7 @@ from navis_controller.navis_websocket import NavisError, NavisWebsocketClient
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 LOG_DIR = Path(__file__).resolve().parent.parent / "log"
-STAGES = ("inspect", "export", "import", "reload")
+STAGES = ("inspect", "export", "import", "areas", "reload")
 NAVIGATION_START_TIMEOUT = 120.0  # s, starting navigation loads the 3D map
 NAVIGATION_STOP_TIMEOUT = 60.0
 LOCALIZATION_TIMEOUT = 30.0
@@ -249,9 +253,9 @@ def class_masks(grey: np.ndarray, classify) -> dict[str, np.ndarray]:
     return {c: labels == c for c in ("occupied", "free", "unknown")}
 
 
-def pick_marker(free: np.ndarray, size: int, margin: int, robot: tuple[float, float] | None, res: float):
+def pick_marker(free: np.ndarray, size: int, margin: int, robot: tuple[float, float] | None, res: float, near=3.0):
     """Top-left (row, col) of a size x size pixel square that has `margin` free pixels all around,
-    preferably about 3 m from the robot (2-8 m), or None."""
+    preferably about `near` m from the robot (2-8 m), or None."""
     w = size + 2 * margin
     h_img, w_img = free.shape
     if w >= min(h_img, w_img):
@@ -268,7 +272,7 @@ def pick_marker(free: np.ndarray, size: int, margin: int, robot: tuple[float, fl
         ok = (d >= 2.0) & (d <= 8.0)
         if not ok.any():
             return None
-        i = np.flatnonzero(ok)[np.argmin(np.abs(d[ok] - 3.0))]
+        i = np.flatnonzero(ok)[np.argmin(np.abs(d[ok] - near))]
     else:
         i = len(rows) // 2
     return int(rows[i]) + margin, int(cols[i]) + margin
@@ -436,10 +440,12 @@ class Monitor:
         self.lost: bool | None = None
         self._odom: tuple[float, Pose] | None = None
         self._localizer: tuple[float, Pose] | None = None
+        self.wheel_odom: Pose | None = None
         node.create_subscription(SlamStatus, "/navis/slam_status", self._on_slam, 10)
         node.create_subscription(NavigationStatus, "/navis/run_management/global_status", self._on_status, 10)
         node.create_subscription(Bool, "/navis/localization_lost", self._on_lost, 10)
         node.create_subscription(Odometry, "/navis/odom", self._on_odom, 10)
+        node.create_subscription(Odometry, "/navis/odom_raw", self._on_wheel_odom, 10)
         node.create_subscription(PoseStamped, "/navis/localizer_pose", self._on_localizer, 10)
 
     def _on_slam(self, m: SlamStatus) -> None:
@@ -455,6 +461,10 @@ class Monitor:
         p = m.pose.pose
         with self._lock:
             self._odom = (time.monotonic(), Pose(p.position.x, p.position.y, yaw_of(p.orientation)))
+
+    def _on_wheel_odom(self, m: Odometry) -> None:
+        p = m.pose.pose
+        self.wheel_odom = Pose(p.position.x, p.position.y, yaw_of(p.orientation))
 
     def _on_localizer(self, m: PoseStamped) -> None:
         p = m.pose
@@ -585,9 +595,11 @@ class MapEditCheck:
             time.sleep(period)
         return bool(condition())
 
-    @staticmethod
-    def ask(question: str) -> bool:
-        """y = go, s/n = skip, q = quit."""
+    def ask(self, question: str) -> bool:
+        """y = go, s/n = skip, q = quit. With --yes every question is answered yes."""
+        if self.args.yes:
+            print(f"\n{question} yes (--yes)")
+            return True
         while True:
             answer = input(f"\n{question} [y]es / [s]kip / [q]uit: ").strip().lstrip("﻿").lower()
             if answer in ("y", "yes"):
@@ -598,6 +610,9 @@ class MapEditCheck:
                 raise Quit
 
     def ask_observation(self, question: str) -> None:
+        if self.args.yes:  # nobody there to look
+            self.note(f"{question} -> not checked (--yes)")
+            return
         answer = input(f"\n{question}\n  (type what you see, Enter to skip): ").strip()
         if answer:
             self.note(f'{question} -> operator: "{answer}"')
@@ -649,7 +664,9 @@ class MapEditCheck:
         return path.read_bytes()
 
     def upload(self, data: bytes, label: str) -> ImportMap.Response:
-        path = self.out / f"{label}.zip"
+        # The file is called like the map: as upload_renamed.zip Navis 1.6.2 said success but added no map.
+        path = self.out / label / f"{self.test_name}.zip"
+        path.parent.mkdir(exist_ok=True)
         path.write_bytes(data)
         return self.call(
             ImportMap, "/navis/import_map", ImportMap.Request(file_path=str(path)), timeout=TRANSFER_TIMEOUT + 10
@@ -732,6 +749,14 @@ class MapEditCheck:
             return None
         values = data.get("values")
         return values if isinstance(values, dict) else {}
+
+    def find_grid_topics(self) -> None:
+        """Add the occupancy grids Navis has now: the costmaps only exist while navigation runs."""
+        topics = self.rosapi_call("/rosapi/topics", "rosapi/Topics") or {}
+        for n, t in zip(topics.get("topics") or [], topics.get("types") or []):
+            if t.replace("/msg/", "/") == GRID_TYPE and n not in self.grid_topics:
+                self.grid_topics[n] = GRID_TYPE
+                self.note(f"occupancy grid topic: `{n}`")
 
     def capture_grid(self, topic: str, navis_type: str, timeout: float | None = None) -> Grid | None:
         timeout = timeout or self.args.grid_timeout
@@ -1037,7 +1062,150 @@ class MapEditCheck:
         if names_a == names_b and all(a.read(n) == b.read(n) for n in names_a):
             self.note("re-export is identical to the upload")
 
-    # --- Stage 4: reload ------------------------------------------------------------------------
+    # --- Stage 4: areas -------------------------------------------------------------------------
+
+    def set_areas(self, areas: list[dict]) -> bool:
+        """Replace all areas of the test map (Navis 1.6.2 ignores `action` and always replaces the list)."""
+        r = self.rosapi_call(
+            "/map_layer/set_areas", "tools_msgs/setAreas", {"action": 0, "map_name": self.test_name, "areas": areas}
+        )
+        return bool(r and r.get("success"))
+
+    def make_plan(self, start: Pose, goal: Pose, frame: str = "map_2d") -> list[tuple[float, float]] | None:
+        """Path from Navis's global planner, [] if it finds none. Plans only, nothing is executed."""
+
+        def stamped(p: Pose) -> dict:
+            q = {"x": 0.0, "y": 0.0, "z": math.sin(p.yaw / 2), "w": math.cos(p.yaw / 2)}
+            return {
+                "header": {"frame_id": frame},
+                "pose": {"position": {"x": p.x, "y": p.y, "z": 0.0}, "orientation": q},
+            }
+
+        args = {"start": stamped(start), "goal": stamped(goal), "tolerance": 0.0}
+        values = self.rosapi_call("/move_base/make_plan", "nav_msgs/GetPlan", args)
+        if values is None:
+            return None
+        poses = [p["pose"]["position"] for p in (values.get("plan") or {}).get("poses") or []]
+        return [(p["x"], p["y"]) for p in poses]
+
+    @staticmethod
+    def describe_plan(path: list[tuple[float, float]] | None, box: Box) -> str:
+        if path is None:
+            return "make_plan failed"
+        if not path:
+            return "no path"
+        length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+        gap = min(math.hypot(max(box.x0 - x, 0, x - box.x1), max(box.y0 - y, 0, y - box.y1)) for x, y in path)
+        return f"{length:.2f} m long, passes {gap:.2f} m from the square"
+
+    def wait_area(self, box: Box, present: bool, timeout: float = 15.0) -> float | None:
+        """Seconds until the square is (or is no longer) blocked in the global costmap, or None."""
+        topic = "/move_base/global_costmap/costmap"
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            grid = self.capture_grid(topic, GRID_TYPE)
+            if grid is not None:
+                r0, r1, c0, c1 = grid.cell_range(box)
+                if bool((grid.data[r0:r1, c0:c1] >= 99).mean() > 0.5) == present:
+                    return time.monotonic() - t0
+            time.sleep(0.2)
+        return None
+
+    def stage_areas(self) -> None:
+        self.heading("4. Keep-out areas")
+        s = self.monitor.slam
+        if any(m.state for m in (s.mapping_3d, s.mapping_2d, s.record)):
+            raise RuntimeError("mapping or recording is running; stop it first")
+        if not self.test_map_exists:
+            raise RuntimeError(f"test map {self.test_name!r} does not exist; run the import stage first")
+        if self.monitor.status is not None and self.monitor.status.status in (
+            NavigationStatus.TASK_IN_PROGRESS,
+            NavigationStatus.TASK_PAUSED,
+            NavigationStatus.TASK_ABNORMALLY_PAUSED,
+        ):
+            raise RuntimeError("a task is running or paused; cancel it first")
+        self.original_nav = s.navigation.name if s.navigation.state else ""
+        if not self.ask(f"Restart navigation on {self.test_name!r} and set test areas on it (no motion)?"):
+            self.note("skipped")
+            return
+        self.wait_for(lambda: self.monitor.wheel_odom is not None, 5.0)
+        wheels = self.monitor.wheel_odom
+        try:
+            self._area_steps()
+        finally:
+            now = self.monitor.wheel_odom
+            if wheels and now:
+                self.note(f"wheel odometry moved {wheels.error_to(now)} during this stage")
+            self.set_areas([])
+            self.restore()
+
+    def _area_steps(self) -> None:
+        if self.monitor.navigating() and self.stop_navigation() is None:
+            return
+        self.set_areas([])
+        if self.start_navigation(self.test_name) is None:
+            return
+        self.localization_line("start", *self.wait_localized())
+        time.sleep(5.0)  # the first pose may still be corrected
+        pose = self.monitor.pose()
+        if pose is None:
+            self.warn("no pose, cannot place the test square")
+            return
+        self.find_grid_topics()
+        baseline = self.capture_grids("areas_baseline")
+        grid = baseline.get("/move_base/global_costmap/costmap")
+        if grid is None:
+            self.warn("no global costmap")
+            return
+        # A free 0.5 m square about 2 m away (inside the 6 x 6 m local costmap), and a goal behind it.
+        res = grid.resolution
+        size = max(2, round(self.args.marker_size / res))
+        robot = ((pose.y - grid.oy) / res, (pose.x - grid.ox) / res)
+        free = (grid.data >= 0) & (grid.data < 99)
+        spot = pick_marker(free, size, round(0.3 / res), robot, res, near=2.0)
+        if spot is None:
+            self.warn("no free spot 2-8 m from the robot for the test square")
+            return
+        x0, y0 = grid.ox + spot[1] * res, grid.oy + spot[0] * res
+        box = Box(x0, y0, x0 + size * res, y0 + size * res)
+        cx, cy = (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
+        heading = math.atan2(cy - pose.y, cx - pose.x)
+        goal, before = None, None
+        for extra in (1.2, 1.5, 1.0, 2.0):
+            d = math.hypot(cx - pose.x, cy - pose.y) + extra
+            goal = Pose(pose.x + d * math.cos(heading), pose.y + d * math.sin(heading), heading)
+            before = self.make_plan(pose, goal)
+            if before:
+                break
+        self.note(f"test square {box}; plan to {goal} without it: {self.describe_plan(before, box)}")
+        corners = ((box.x0, box.y0), (box.x1, box.y0), (box.x1, box.y1), (box.x0, box.y1))
+        area = {
+            "id": "editcheck",
+            "type": 0,
+            "data": 0.0,
+            "title": "editcheck",
+            "isBlock": True,
+            "enable": True,
+            "points": [{"x": x, "y": y, "z": 0.0} for x, y in corners],
+        }
+        self.note(f"set_areas: success {self.set_areas([area])}")
+        seconds = self.wait_area(box, present=True)
+        self.note(f"blocked in the global costmap after {seconds:.1f} s" if seconds else "never in the global costmap")
+        self.check_marker("area set", baseline, box)
+        self.note(f"plan with the area: {self.describe_plan(self.make_plan(pose, goal), box)}")
+        self.note(f"plan into the area: {self.describe_plan(self.make_plan(pose, Pose(cx, cy, heading)), box)}")
+
+        if self.stop_navigation() is None or self.start_navigation(self.test_name) is None:
+            return
+        self.localization_line("after a navigation restart", *self.wait_localized())
+        self.note(f"area still blocked after the restart: {self.wait_area(box, present=True) is not None}")
+
+        self.note(f"set_areas with an empty list: success {self.set_areas([])}")
+        seconds = self.wait_area(box, present=False)
+        self.note(f"gone from the costmap after {seconds:.1f} s" if seconds else "**still in the costmap**")
+        self.note(f"plan without the area: {self.describe_plan(self.make_plan(pose, goal), box)}")
+
+    # --- Stage 5: reload ------------------------------------------------------------------------
 
     def marker_png(self, pkg: MapPackage) -> tuple[bytes, Box] | None:
         img = Image.open(io.BytesIO(pkg.png))
@@ -1085,7 +1253,7 @@ class MapEditCheck:
         return seen
 
     def stage_reload(self) -> None:
-        self.heading("4. Reloading an edited map")
+        self.heading("5. Reloading an edited map")
         s = self.monitor.slam
         busy = [
             n
@@ -1143,6 +1311,7 @@ class MapEditCheck:
             self.saved_pose = pose  # reference for the later restarts
         if self.saved_pose is not None:
             self.seed_pose(self.saved_pose)
+        self.find_grid_topics()
         baseline = self.capture_grids("baseline")
         for g in baseline.values():
             self.note(g.describe())
@@ -1157,7 +1326,7 @@ class MapEditCheck:
         png, box = marked
         edited = replace_entry(zip_data, pkg.png_entry, png)
 
-        self.heading("4. Upload while navigating")
+        self.heading("5. Upload while navigating")
         before = self.list_maps()
         r = self.upload(edited, "upload_marker")
         self.note(
@@ -1187,7 +1356,7 @@ class MapEditCheck:
                 return
 
             for id_type in (NavInput.Request.ID_SET_MAP, NavInput.Request.ID_CHANGE_MAP):
-                self.heading(f"4. Hot swap with `{id_type}`")
+                self.heading(f"5. Hot swap with `{id_type}`")
                 if not self.ask(f"Call nav_input {id_type} start {test!r} while navigating (no motion)?"):
                     self.note("skipped")
                     continue
@@ -1210,7 +1379,7 @@ class MapEditCheck:
                     self.ask_observation(f"Does the Navis web UI show the marker square ({box})?")
                     return
 
-        self.heading("4. Full navigation restart")
+        self.heading("5. Full navigation restart")
         if not self.ask(f"Stop and start navigation on {test!r} (no motion)?"):
             self.note("skipped")
             return
@@ -1229,7 +1398,7 @@ class MapEditCheck:
         self.ask_observation(f"Does the Navis web UI show the marker square ({box})?")
 
     def restore(self) -> None:
-        self.heading("4. Restore")
+        self.heading("Restore")
         try:
             target = self.original_nav
             if self.monitor.navigating(self.test_name):
@@ -1322,6 +1491,9 @@ def main() -> int:
         default=[],
         metavar="TOPIC",
         help="also watch this nav_msgs/OccupancyGrid topic (repeatable)",
+    )
+    parser.add_argument(
+        "--yes", action="store_true", help="answer yes to every question (someone still has to be at the robot)"
     )
     parser.add_argument("--grid-timeout", type=float, default=10.0, help="wait this long for each grid (s)")
     args = parser.parse_args()

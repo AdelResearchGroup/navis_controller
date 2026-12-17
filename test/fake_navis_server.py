@@ -9,7 +9,8 @@ navigation is running a real-time task (/realtime_task) or a stored task (/run_l
 to each task point in turn (turn towards the point, drive, turn to the heading) and reports progress
 on /run_management/global_status and /run_management/task_status. /odom (map pose) and /odom_raw
 (pose since startup) follow the simulated base; /initialpose re-localizes it, and
-/run_management/navi_task/cancel cancels the task. Obstacles, speed ramps and loops are not
+/run_management/navi_task/cancel cancels the task. Map areas are stored, and blocked ones show up in
+the global costmap and stop make_plan (which plans a straight line) while navigating on their map. Obstacles, speed ramps and loops are not
 simulated.
 
 Use from tests:
@@ -162,9 +163,14 @@ class FakeNavis:
         self.task_theta_in_degrees = True  # units of task point "theta" (the manual's examples use degrees)
         self.service_delay: Callable[[str, dict], float] = lambda service, args: 0.0
 
+        self.costmap_delay = 0.0  # s until changed areas show up in the global costmap
+
         self.valid_tokens: set[str] = set()
         self.tasks = {("office", "p1"): json.loads(json.dumps(TASK_P1))}
         self.topic_messages = json.loads(json.dumps(TOPIC_MESSAGES))  # deep copy: navigation state changes
+
+        self.areas: dict[str, list[dict]] = {}  # map name -> areas, as in /map_layer/set_areas
+        self._areas_before: tuple[float, list[dict]] = (0.0, [])  # when they last changed, and from what
 
         self._conns: list[dict] = []
         self._motion_lock = threading.Lock()
@@ -634,7 +640,57 @@ class FakeNavis:
             self._nav = None
             self._set_global_status(TASK_COMPLETED, "task completed")
 
+    def _blocked(self, x: float, y: float) -> bool:
+        """Is the point within 0.45 m (the footprint's half width) of a blocked area of the navigated map?
+        Areas count as their bounding boxes."""
+        nav = self.topic_messages["/slam_status"]["nav"]
+        changed, before = self._areas_before
+        live = time.monotonic() - changed >= self.costmap_delay
+        for area in self.areas.get(nav["name"], []) if live else before:
+            if area["isBlock"] and area["enable"]:
+                xs, ys = [p["x"] for p in area["points"]], [p["y"] for p in area["points"]]
+                if math.hypot(max(min(xs) - x, 0, x - max(xs)), max(min(ys) - y, 0, y - max(ys))) < 0.45:
+                    return True
+        return False
+
+    def _costmap(self) -> Optional[dict]:
+        if not self.topic_messages["/slam_status"]["nav"]["state"]:
+            return None
+        n, res, origin = 100, 0.1, -5.0
+        cells = [origin + (i + 0.5) * res for i in range(n)]
+        return {
+            "header": {"stamp": _stamp(), "frame_id": "map_2d", "seq": 0},
+            "info": {
+                "map_load_time": {"secs": 0, "nsecs": 0},
+                "resolution": res,
+                "width": n,
+                "height": n,
+                "origin": {
+                    "position": {"x": origin, "y": origin, "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0},
+                },
+            },
+            "data": [99 if self._blocked(x, y) else 0 for y in cells for x in cells],
+        }
+
+    def _make_plan(self, args: dict) -> dict:
+        a, b = (args[k]["pose"]["position"] for k in ("start", "goal"))
+        n = 20
+        line = [(a["x"] + (b["x"] - a["x"]) * i / n, a["y"] + (b["y"] - a["y"]) * i / n) for i in range(n + 1)]
+        header = {"stamp": _stamp(), "frame_id": "map_2d", "seq": 0}
+        poses = [
+            {
+                "header": header,
+                "pose": {"position": {"x": x, "y": y, "z": 0.0}, "orientation": args["goal"]["pose"]["orientation"]},
+            }
+            for x, y in line
+        ]
+        blocked = any(self._blocked(x, y) for x, y in line)
+        return {"plan": {"header": header, "poses": [] if blocked else poses}}
+
     def _dynamic_message(self, topic: str):
+        if topic == "/move_base/global_costmap/costmap":
+            return self._costmap()
         if topic == "/odom_raw":
             m = self._integrate()
             return _odometry("odom", m["x"], m["y"], m["yaw"], m["v"], m["w"])
@@ -692,6 +748,14 @@ class FakeNavis:
                 "max_charge_level": args.get("max_charge_level"),
                 "success": True,
             }
+        elif service == "/map_layer/get_areas":
+            values = {"success": True, "message": "", "areas": self.areas.get(args.get("map_name"), [])}
+        elif service == "/map_layer/set_areas":
+            self._areas_before = (time.monotonic(), self.areas.get(args["map_name"], []))
+            self.areas[args["map_name"]] = args["areas"]
+            values = {"success": True, "message": ""}
+        elif service == "/move_base/make_plan" and self.topic_messages["/slam_status"]["nav"]["state"]:
+            values = self._make_plan(args)
         else:
             result, values = False, f"unknown service {service}"
         response = {"op": "service_response", "service": service, "result": result, "values": values}
