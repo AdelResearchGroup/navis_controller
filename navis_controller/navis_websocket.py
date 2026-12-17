@@ -35,6 +35,10 @@ Velocity safety: navis/cmd_vel is only forwarded after navis/enable_cmd_vel, spe
 max_linear_speed / max_angular_speed, and a zero twist is sent when forwarding is disabled, when
 navis/cmd_vel goes quiet for cmd_vel_timeout after a non-zero command, and when the node shuts down.
 These parameters and cmd_vel_topic can be changed at runtime (cmd_vel_topic only while disabled).
+
+planning_only (parameter): for simulations that plan with the real Navis. The node only offers navis/slam_status,
+navis/get_areas, navis/set_areas, navis/get_costmap and navis/make_plan, and sends Navis nothing else, so it cannot
+move the robot. navis/set_areas then only writes to maps whose name ends with planning_map_suffix.
 """
 
 import array
@@ -67,7 +71,7 @@ from navis_msgs.msg import (
     TaskStatus,
 )
 from navis_msgs.srv import GetAreas, GetChargePoint, GetCostmap, MakePlan, NavInput, SetAreas, SetChargeLevel
-from rcl_interfaces.msg import Log, SetParametersResult
+from rcl_interfaces.msg import Log, ParameterDescriptor, SetParametersResult
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -442,6 +446,11 @@ class _PendingCall:
         self.error: Optional[str] = None
 
 
+# All that a planning_only bridge may send to Navis: none of it moves the robot
+_PLANNING_OPS = {"ping", "subscribe", "unsubscribe"}
+_PLANNING_CALLS = {"/map_layer/get_areas", "/map_layer/set_areas", "/move_base/make_plan"}
+
+
 class NavisWebsocketClient(Node):
     def __init__(self, **kwargs):
         super().__init__("navis_websocket", **kwargs)
@@ -463,6 +472,12 @@ class NavisWebsocketClient(Node):
         # Send a stop if navis/cmd_vel goes quiet for this long after a non-zero command (0 = off).
         self.declare_parameter("cmd_vel_timeout", 0.5)
 
+        read_only = ParameterDescriptor(read_only=True)
+        self.declare_parameter("planning_only", False, read_only)
+        self.declare_parameter("planning_map_suffix", "_sim", read_only)
+
+        self._planning_only = bool(self.get_parameter("planning_only").value)
+        self._planning_map_suffix = self.get_parameter("planning_map_suffix").value
         self._url = self.get_parameter("ws_url").value
         self._always = {t if t.startswith("/") else "/" + t for t in self.get_parameter("always_subscribe").value if t}
         self._use_cbor = bool(self.get_parameter("use_cbor").value)
@@ -528,6 +543,7 @@ class NavisWebsocketClient(Node):
             TopicSpec("/odom", "nav_msgs/Odometry", Odometry, _generic(Odometry)),
             TopicSpec("/odom_raw", "nav_msgs/Odometry", Odometry, _generic(Odometry)),
             TopicSpec("/run_management/visual_path", "nav_msgs/Path", Path, _generic(Path)),
+            TopicSpec("/move_base/GlobalPlanner/plan", "nav_msgs/Path", Path, self._plan_in_map_frame),
             TopicSpec("/map_progress", "std_msgs/Int32", Int32, _generic(Int32)),
             TopicSpec(
                 "/find_charger/get_charge_point",
@@ -536,6 +552,8 @@ class NavisWebsocketClient(Node):
                 lambda d: _charge_point_pose(d, self._map_frame),
             ),
         ]
+        if self._planning_only:  # the rest is about the real robot, which the simulation replaces
+            specs = [s for s in specs if s.navis_topic == "/slam_status"]
         self._specs = {s.navis_topic: s for s in specs}
         self._pubs = {s.navis_topic: self.create_publisher(s.ros_type, "navis" + s.navis_topic, 10) for s in specs}
         unknown = self._always - self._specs.keys()
@@ -543,14 +561,16 @@ class NavisWebsocketClient(Node):
             self.get_logger().warning(f"always_subscribe contains unsupported topics: {sorted(unknown)}")
 
         # --- Commands from ROS -----------------------------------------------------------------
-        self.create_subscription(Twist, "navis/cmd_vel", self._cmd_vel_cb, 10, callback_group=self._cb_group)
-        self.create_timer(0.05, self._cmd_vel_watchdog, callback_group=self._cb_group)
-        self.create_subscription(LightCommand, "navis/light_command", self._light_cb, 10, callback_group=self._cb_group)
-        self.create_subscription(
-            PoseWithCovarianceStamped, "navis/initialpose", self._initialpose_cb, 10, callback_group=self._cb_group
-        )
+        if not self._planning_only:
+            self._create_command_subscriptions()
 
-        services = [
+        planning_services = [
+            (GetAreas, "navis/get_areas", self._get_areas_cb),
+            (SetAreas, "navis/set_areas", self._set_areas_cb),
+            (GetCostmap, "navis/get_costmap", self._get_costmap_cb),
+            (MakePlan, "navis/make_plan", self._make_plan_cb),
+        ]
+        command_services = [
             (NavInput, "navis/nav_input", self._nav_input_cb),
             (Trigger, "navis/cancel_task", self._cancel_task_cb),
             (SetBool, "navis/pause_task", self._pause_task_cb),
@@ -561,11 +581,8 @@ class NavisWebsocketClient(Node):
             (SetBool, "navis/set_charging", self._set_charging_cb),
             (SetChargeLevel, "navis/set_charge_level", self._set_charge_level_cb),
             (SetBool, "navis/enable_cmd_vel", self._enable_cmd_vel_cb),
-            (GetAreas, "navis/get_areas", self._get_areas_cb),
-            (SetAreas, "navis/set_areas", self._set_areas_cb),
-            (GetCostmap, "navis/get_costmap", self._get_costmap_cb),
-            (MakePlan, "navis/make_plan", self._make_plan_cb),
         ]
+        services = planning_services + ([] if self._planning_only else command_services)
         for srv_type, name, handler in services:
             self.create_service(srv_type, name, self._wrap(handler), callback_group=self._cb_group)
 
@@ -589,6 +606,19 @@ class NavisWebsocketClient(Node):
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, name="navis_ws", daemon=True)
         self._thread.start()
+
+        if self._planning_only:
+            self.get_logger().info(
+                f"Planning only: cannot move the robot; areas only on maps named *{self._planning_map_suffix}"
+            )
+
+    def _create_command_subscriptions(self) -> None:
+        self.create_subscription(Twist, "navis/cmd_vel", self._cmd_vel_cb, 10, callback_group=self._cb_group)
+        self.create_timer(0.05, self._cmd_vel_watchdog, callback_group=self._cb_group)
+        self.create_subscription(LightCommand, "navis/light_command", self._light_cb, 10, callback_group=self._cb_group)
+        self.create_subscription(
+            PoseWithCovarianceStamped, "navis/initialpose", self._initialpose_cb, 10, callback_group=self._cb_group
+        )
 
     # ------------------------------------------------------------------------------------------
     # Websocket thread (asyncio)
@@ -661,6 +691,10 @@ class NavisWebsocketClient(Node):
 
     def _send(self, msg: dict) -> None:
         """Send a message from a ROS thread. Raises NavisError if it could not be sent."""
+        if self._planning_only:
+            op = msg.get("op")
+            if op not in _PLANNING_OPS and not (op == "call_service" and msg.get("service") in _PLANNING_CALLS):
+                raise NavisError(f"planning_only: not sending {op} {msg.get('service') or msg.get('topic') or ''}")
         if self._ws is None:
             raise NavisError(f"not connected to Navis at {self._url}")
         future = asyncio.run_coroutine_threadsafe(self._async_send(self._encode(msg)), self._loop)
@@ -733,6 +767,13 @@ class NavisWebsocketClient(Node):
         elif isinstance(msg, Log) and msg.stamp.sec == 0 and msg.stamp.nanosec == 0:
             msg.stamp = self.get_clock().now().to_msg()
         self._pubs[topic].publish(msg)
+
+    def _plan_in_map_frame(self, d: dict) -> Path:
+        m = fill_message(Path(), _normalize_ros1(d))
+        m.header.frame_id = self._map_frame
+        for pose in m.poses:
+            pose.header.frame_id = self._map_frame
+        return m
 
     def _gnss_with_frame(self, d: dict) -> GnssStatus:
         m = _gnss_status(d)
@@ -932,6 +973,11 @@ class NavisWebsocketClient(Node):
     def _set_areas_cb(self, request: SetAreas.Request, response: SetAreas.Response):
         if not request.map_name:
             raise NavisError("map_name is empty")
+        if self._planning_only and not request.map_name.endswith(self._planning_map_suffix):
+            raise NavisError(
+                f"planning_only: areas are only written to maps named *{self._planning_map_suffix}, "
+                f"not {request.map_name}"
+            )
         short = [a.id for a in request.areas if len(a.points) < 3]
         if short:
             raise NavisError(f"areas need at least 3 points: {', '.join(short)}")
@@ -991,10 +1037,7 @@ class NavisWebsocketClient(Node):
         data = self._call_service("/move_base/make_plan", "nav_msgs/GetPlan", args)
         if not data.get("result", False):
             raise NavisError(f"make_plan failed: {data.get('values')}")
-        path = fill_message(Path(), _normalize_ros1(self._values(data).get("plan") or {}))
-        path.header.frame_id = self._map_frame
-        for pose in path.poses:
-            pose.header.frame_id = self._map_frame
+        path = self._plan_in_map_frame(self._values(data).get("plan") or {})
         response.plan = path
         response.success = bool(path.poses)
         response.message = "success" if response.success else "no path found"
@@ -1143,7 +1186,7 @@ class NavisWebsocketClient(Node):
     # ------------------------------------------------------------------------------------------
 
     def destroy_node(self):
-        if self._ws is not None and self._loop.is_running():
+        if self._ws is not None and self._loop.is_running() and not self._planning_only:
             self._stop("node shutting down")  # never leave the base moving
         self._stopping = True
         ws = self._ws

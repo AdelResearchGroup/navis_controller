@@ -41,7 +41,7 @@ from sensor_msgs.msg import BatteryState
 from std_srvs.srv import SetBool, Trigger
 
 from navis_controller.navis_http import NavisHTTPClient
-from navis_controller.navis_websocket import NavisWebsocketClient
+from navis_controller.navis_websocket import NavisError, NavisWebsocketClient
 
 
 @pytest.fixture(scope="module")
@@ -388,6 +388,55 @@ def test_make_plan_errors(h, navigating):
     assert "odom" in plan(h, (0.0, 0.0), (1.0, 0.0), frame="odom").message
     h.fake.set_navigation(False)
     assert "make_plan failed" in plan(h, (0.0, 0.0), (1.0, 0.0)).message
+
+
+def test_planning_only_cannot_command_the_robot(h, navigating):
+    node = NavisWebsocketClient(
+        namespace="sim",
+        parameter_overrides=[
+            Parameter("ws_url", value=f"ws://127.0.0.1:{h.fake.ws_port}"),
+            Parameter("planning_only", value=True),
+            Parameter("cmd_vel_enabled", value=True),  # must not matter
+        ],
+    )
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    thread = threading.Thread(target=executor.spin, daemon=True)
+    thread.start()
+    start = len(h.fake.ws_received)
+    try:
+        assert wait_for(lambda: node._ws is not None)
+        names = {name for name, _ in node.get_service_names_and_types_by_node("navis_websocket", "/sim")}
+        assert {n for n in names if "/navis/" in n} == {
+            f"/sim/navis/{n}" for n in ("get_areas", "set_areas", "get_costmap", "make_plan")
+        }
+        assert not [s.topic_name for s in node.subscriptions if "navis" in s.topic_name]
+
+        # Every way to send a command is refused where messages leave the node
+        for command in (
+            lambda: node._send_twist(0.1, 0.0),
+            lambda: node._nav_input_cb(NavInput.Request(op_type="start", id_type="navigation"), NavInput.Response()),
+            lambda: node._cancel_task_cb(Trigger.Request(), Trigger.Response()),
+            lambda: node._set_charging_cb(SetBool.Request(data=True), SetBool.Response()),
+        ):
+            with pytest.raises(NavisError, match="planning_only"):
+                command()
+
+        request = SetAreas.Request(map_name="office", areas=[square("a", 2.0, 1.0)])
+        res = h.call(SetAreas, "/sim/navis/set_areas", request)
+        assert not res.success and "_sim" in res.message and "office" not in h.fake.areas
+        h.fake.set_navigation(True, "office_sim")
+        request.map_name = "office_sim"
+        assert h.call(SetAreas, "/sim/navis/set_areas", request).success
+        assert h.call(GetCostmap, "/sim/navis/get_costmap").success
+        goal = MakePlan.Request()
+        goal.goal.pose.position.x = -1.0
+        assert h.call(MakePlan, "/sim/navis/make_plan", goal).success
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+    sent = [m for m in h.fake.ws_received[start:] if m.get("op") == "publish"]
+    assert sent == []  # no stop command on shutdown either
 
 
 def test_cancel_task(h):

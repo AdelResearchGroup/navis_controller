@@ -164,6 +164,7 @@ Navis topics are republished as `navis/<navis topic>`:
 | `navis/odom` | `nav_msgs/msg/Odometry` (robot pose in the map, navigation only) |
 | `navis/odom_raw` | `nav_msgs/msg/Odometry` (relative to the startup point) |
 | `navis/run_management/visual_path` | `nav_msgs/msg/Path` |
+| `navis/move_base/GlobalPlanner/plan` | `nav_msgs/msg/Path` (the global planner's path, while driving) |
 | `navis/map_progress` | `std_msgs/msg/Int32` (mapping progress, %) |
 | `navis/find_charger/get_charge_point` | `geometry_msgs/msg/PoseStamped` |
 
@@ -230,10 +231,29 @@ navigating, without reloading the map. Measured with Navis Board 1.6.2 (2026-12-
 | `cmd_vel_topic` | `/cmd_vel` (`config/navis.yaml`: `/run_management/virtual_joy`) | Navis topic that velocity commands are published to. On the robot a velocity mux (`/mux_vel`) forwards either `/cmd_vel` (Navis's navigation output) or `/run_management/virtual_joy` (manual input) to the base; use `virtual_joy` |
 | `cmd_vel_enabled` | `false` | start with `navis/cmd_vel` forwarding enabled |
 | `max_linear_speed`, `max_angular_speed` | `1.5`, `1.5` | clamp for forwarded velocities (m/s, rad/s) |
+| `planning_only` | `false` | only plan with Navis, never command it (see [Planning only](#planning-only-for-simulations)) |
+| `planning_map_suffix` | `_sim` | with `planning_only`, areas are only written to maps whose name ends with this |
 | `cmd_vel_timeout` | `0.5` | send a stop if `navis/cmd_vel` goes quiet this long after a non-zero command (s, 0 = off) |
 
 Timestamps are replaced with local time by default because the robot clock is not guaranteed to be
 in sync with the ROS machine.
+
+### Planning only (for simulations)
+
+With `planning_only:=true` a simulated robot can plan with the real Navis while the real robot stands still. The
+node offers only `navis/slam_status`, `get_areas`, `set_areas`, `get_costmap` and `make_plan`, and refuses to send
+Navis anything else. Don't start `navis_http` next to it: that node can start tasks.
+
+Navis only plans while navigation runs, and simulated keep-outs must not end up on a map the robot uses, so areas are
+only written to a copy named `<map>_sim`. `tools/planning_map.py` makes the copy and starts navigation on it:
+
+```bash
+python3 tools/planning_map.py start --map office    # copy office to office_sim, start navigation on it
+python3 tools/planning_map.py stop --map office     # stop navigation, delete the copy
+```
+
+The robot doesn't move, but it is in navigation mode: don't send it tasks from the web UI. Obstacles its lidar sees
+now are in the costmap too.
 
 ## Testing
 
