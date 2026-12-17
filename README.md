@@ -32,6 +32,7 @@ pixi shell            # shell with ROS and install/ sourced
 | `pixi run launch` | `ros2 launch navis_controller navis.launch.py` (append launch args) |
 | `pixi run fake-navis` | fake Navis server on ports 8880/9090; launch with `robot_ip:=127.0.0.1` |
 | `pixi run motion-check` / `waypoint-check` | interactive motion checks on the robot (see [Tests on the robot](#tests-on-the-robot)) |
+| `pixi run map-edit-check` | interactive check of map export/import and reloading on the robot, no motion (see [Map edit check](#map-edit-check-no-motion)) |
 | `pixi run format` / `lint` | ruff |
 
 On Windows, building `navis_msgs` needs Visual Studio 2022 (or Build Tools) with the C++ workload.
@@ -291,6 +292,26 @@ slash, valid quaternions, consistent LaserScan/PointCloud2 sizes, battery percen
 when unused, and the charge point. Topics that depend on hardware or the current mode (camera, GNSS,
 point cloud, localization) are skipped when nothing arrives within 5 s. It cannot tell whether task
 headings are in degrees or radians; compare a task's heading with the Navis web UI for that.
+
+### Map edit check (no motion)
+
+`tools/map_edit_check.py` collects what the map editor needs to know: the layout of the exported map
+ZIP, what the PNG pixel values mean, whether a renamed copy imports under its new name, whether an
+edited map can be re-uploaded while navigating on it, and whether `set_map`, `change_map` or only a
+navigation restart loads it (checked with an occupied marker square in Navis's occupancy grids). It
+also measures relocalization after each reload, with and without the saved pose as a seed. It never
+touches `--map` itself: all writes go to a copy, `<map>_editcheck`, and every step that changes the
+robot's state asks first. It never moves the base.
+
+```bash
+pixi run map-edit-check --robot-ip 192.168.6.102 --map office                         # everything
+pixi run map-edit-check --robot-ip 192.168.6.102 --map office --stages inspect export # read-only
+```
+
+Navigation should be running and localized on `--map` with no task active, so that the pose can be
+saved and navigation restored at the end. The marker goes to a free spot 2-8 m from the robot; choose
+one with `--marker X Y`. The results go to `log/map_edit_check_<time>/report.md`, next to the exported
+ZIPs, PNGs and grid snapshots.
 
 ### Motion check (moves the robot)
 

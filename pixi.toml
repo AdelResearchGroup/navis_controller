@@ -19,6 +19,8 @@ launch = "ros2 launch navis_controller navis.launch.py"
 motion-check = "python tools/motion_check.py"
 # Interactive navigation to a map pose on the robot (see tools/waypoint_check.py). Stand next to the robot.
 waypoint-check = "python tools/waypoint_check.py"
+# Collects what the map editor needs to know about Navis map files and reloading (see tools/map_edit_check.py). The base does not move.
+map-edit-check = "python tools/map_edit_check.py"
 fake-navis = "python test/fake_navis_server.py --http-port 8880 --ws-port 9090 -v"
 format = "ruff format"
 lint = "ruff check"
@@ -45,6 +47,7 @@ cbor2 = "*"
 numpy = ">=1.26.4,<2"
 pytest = ">=8.3.5,<9"
 ruff = ">=0.9.7,<0.10"
+pillow = ">=13.0.0,<14"
 
 [activation.env]
 RMW_IMPLEMENTATION = "rmw_fastrtps_cpp"
